@@ -67,7 +67,7 @@ function releaseRow(r) {
     el('span', {class: 'm'},
       el('span', {}, r.source), r.quality && el('span', {}, r.quality), r.size ? el('span', {}, size(r.size)) : null,
       r.seeds != null && el('span', {class: r.seeds ? 'ok' : 'bad'}, `${r.seeds} seeds`), (r.webseed || r.hosted) && el('span', {class: 'ok'}, 'servidor direto'),
-      r.votes ? el('span', {class: 'warn'}, `★ ${r.rating.toFixed(1).replace('.', ',')} (${r.votes})`) : null, r.popularity ? el('span', {}, `${count(r.popularity)} ${r.source.startsWith('PeerTube') ? 'views' : 'downloads'}`) : null,
+      r.votes ? el('span', {class: 'warn'}, `★ ${r.rating.toFixed(1).replace('.', ',')} (${r.votes})`) : null, r.popularity ? el('span', {}, `${count(r.popularity)} ${r.source === 'Internet Archive' ? 'downloads' : 'visualizações'}`) : null,
       el('span', {class: r.audio.length ? 'tag' : ''}, 'áudio ' + (r.audio.map(langName).join(', ') || (r.multi ? 'multi' : '?')) + (r.guess ? ' (provável)' : '')),
       r.subs.length ? el('span', {class: 'tag sub'}, 'leg. ' + r.subs.map(langName).join(', ')) : null,
       r.direct && el('span', {class: 'warn'}, 'link direto: toca no Kodi')));
@@ -93,7 +93,7 @@ function renderResults() {
       poster(t.poster) ? el('img', {src: poster(t.poster), alt: '', loading: 'lazy', referrerPolicy: 'no-referrer', onerror: e => e.target.replaceWith(el('div', {class: 'noimg'}, 'sem capa'))}) : el('div', {class: 'noimg'}, 'sem capa'),
       el('span', {}, t.name, el('small', {}, `${t.year} ${t.type === 'series' ? 'série' : 'filme'}`))))) : null,
     S.found.collection && el('button', {onclick: () => { S.found = null; renderResults(); }}, '← acervos'),
-    el('h3', {}, S.found.collection || 'torrents'), releaseList(releases, 'Nenhum torrent com estes filtros.'));
+    el('h3', {}, S.found.collection || 'resultados'), releaseList(releases, 'Nada encontrado com estes filtros.'));
 }
 
 const load = async (path, extra = {}) => {
@@ -189,14 +189,14 @@ async function play(body) {
 }
 
 // ---------- downloads ----------
-const COLORS = {erro: 'bad', pausado: 'warn', semeando: 'ok'};
+const COLORS = {erro: 'bad', pausado: 'warn', semeando: 'ok', 'concluído': 'ok'};
 function torrentRow(t, mini) {
   return el('button', {class: 'row' + (!mini && S.sel === t.key ? ' on' : ''), 'data-key': t.key, onclick: () => { S.sel = t.key; go(2); renderDownloads(); }},
     el('span', {class: 't'}, t.title && !mini ? `${t.title}  ` : '', el('span', {class: t.title && !mini ? 'dim' : ''}, t.name)),
     el('div', {class: 'meter' + (t.progress >= 1 ? ' done' : '')}, el('i', {style: `width:${(t.progress * 100).toFixed(1)}%`})),
     el('span', {class: 'm'}, el('span', {class: COLORS[t.state] || ''}, t.state), el('span', {}, `${Math.floor(t.progress * 100)}%`),
       t.size ? el('span', {}, size(t.size)) : null, t.down ? el('span', {}, `↓ ${size(t.down)}/s`) : null, t.up ? el('span', {}, `↑ ${size(t.up)}/s`) : null,
-      !mini && el('span', {}, `${t.peers} peers`), !mini && t.tracks.some(x => x.type === 'audio' && x.lang) ? el('span', {class: 'tag'}, 'áudio ' + [...new Set(t.tracks.filter(x => x.type === 'audio' && x.lang).map(x => langName(x.lang)))].join(', ')) : null, !mini && t.subs.length ? el('span', {class: 'tag sub'}, 'leg. ' + t.subs.map(s => langName(s.lang)).join(', ')) : null));
+      !mini && !t.http && el('span', {}, `${t.peers} peers`), !mini && t.tracks.some(x => x.type === 'audio' && x.lang) ? el('span', {class: 'tag'}, 'áudio ' + [...new Set(t.tracks.filter(x => x.type === 'audio' && x.lang).map(x => langName(x.lang)))].join(', ')) : null, !mini && t.subs.length ? el('span', {class: 'tag sub'}, 'leg. ' + t.subs.map(s => langName(s.lang)).join(', ')) : null));
 }
 function keepFocus(sel, draw) {
   const had = document.activeElement?.closest(sel) && document.activeElement;
@@ -225,14 +225,14 @@ function torrentDetail(t) {
   return [el('h2', {}, t.title || t.name), t.error && el('p', {class: 'bad'}, t.error),
     el('div', {class: 'acts'},
       el('button', {class: 'main', onclick: run(() => play({key: t.key}))}, 'reproduzir no Kodi'),
-      t.state === 'pausado' || t.state === 'erro' ? el('button', {onclick: act('resume')}, 'retomar') : el('button', {onclick: act('pause')}, 'pausar'),
+      t.state === 'pausado' || t.state === 'erro' ? el('button', {onclick: act('resume')}, 'retomar') : t.state !== 'concluído' && el('button', {onclick: act('pause')}, 'pausar'),
       el('button', {class: 'bad', onclick: () => removeMenu(t)}, 'remover')),
     !t.tracks.length && t.probing ? el('p', {class: 'dim'}, 'lendo os idiomas do arquivo…') : null, missing(t),
     t.tracks.length ? [el('h3', {}, 'faixas no arquivo'), el('p', {}, `áudio: ${tracks('audio') || 'nenhum'}`, el('br'), `legendas embutidas: ${tracks('subtitle') || 'nenhuma'}`)] : null,
     t.subs.length ? [el('h3', {}, 'legendas baixadas'), t.subs.map(s => el('p', {}, s.name))] : null,
     el('h3', {}, 'arquivos'), !t.files.length && el('p', {class: 'dim'}, 'buscando metadados nos peers…'),
     t.files.map(f => el('div', {class: 'line'},
-      el('input', {type: 'checkbox', checked: f.wanted, 'aria-label': 'Baixar ' + f.path, onchange: e => act('files', {wanted: t.files.filter(x => x === f ? e.target.checked : x.wanted).map(x => x.index)})()}),
+      !t.http && el('input', {type: 'checkbox', checked: f.wanted, 'aria-label': 'Baixar ' + f.path, onchange: e => act('files', {wanted: t.files.filter(x => x === f ? e.target.checked : x.wanted).map(x => x.index)})()}),
       el('div', {class: f.wanted ? '' : 'dim'}, f.path, el('div', {class: 'dim'}, `${size(f.size) || '0 B'}${f.wanted && f.size ? `  ${Math.floor(f.done / f.size * 100)}%` : ''}`)),
       f.media && f.wanted ? el('button', {onclick: run(() => play({key: t.key, file: f.index}))}, 'Kodi') : null))].flat(2);
 }
@@ -285,6 +285,9 @@ function renderConfig() {
     c.torznab.map(t => removable(t.name, t.host, 'torznab', t.n)),
     el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.archive, onchange: run(e => save('settings', {archive: e.target.checked}))}), el('div', {}, 'Internet Archive', el('div', {class: 'dim'}, 'acervo livre e em domínio público, sem configuração'))),
     el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.peertube, onchange: run(e => save('settings', {peertube: e.target.checked}))}), el('div', {}, 'PeerTube', el('div', {class: 'dim'}, 'vídeos independentes, com idioma e legendas informados pelo autor'))),
+    el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.eduplay, onchange: run(e => save('settings', {eduplay: e.target.checked}))}), el('div', {}, 'EduPlay', el('div', {class: 'dim'}, 'vídeos de universidades brasileiras que permitem download'))),
+    el('h3', {}, 'podcasts'), el('p', {class: 'dim'}, 'Já vêm Rádio Senado, Rádio USP e Podcast Unesp. Adicione o endereço RSS de qualquer podcast.'),
+    form('salvar podcasts', [field('Um por linha', {name: 'podcasts', rows: 7, value: c.podcasts.join('\n')})], d => save('settings', {podcasts: d.podcasts.split('\n')})),
     el('h3', {}, 'trackers de anúncio'), el('p', {class: 'dim'}, 'Somados a links magnet para achar mais peers. Nunca são usados em arquivos .torrent.'),
     form('salvar trackers', [field('Um por linha', {name: 'trackers', rows: 7, value: c.trackers.join('\n')})], d => save('settings', {trackers: d.trackers.split('\n')})));
   put('#kodi', el('h3', {}, 'ver os arquivos no Kodi'), el('p', {}, 'Em Vídeos, Arquivos, Adicionar vídeos, digite este endereço:'), el('p', {}, el('code', {}, c.media_url)),

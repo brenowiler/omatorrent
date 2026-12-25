@@ -36,17 +36,21 @@ sudo ufw allow from 192.168.0.0/16 to any port 8787 proto tcp
 |---|---|
 | Internet Archive | Já vem ligado. Acervo livre e em domínio público. |
 | PeerTube | Já vem ligado. Vídeos independentes de centenas de servidores, inclusive brasileiros, com idioma e legendas informados pelo autor. |
+| EduPlay (RNP) | Já vem ligada. Vídeos de universidades brasileiras, só os que a instituição liberou para download. Muitos têm legenda automática em português. |
+| Podcasts | Já vêm Rádio Senado, Rádio USP e Podcast Unesp. Área 3 para adicionar o RSS de qualquer outro. |
 | Addons do Stremio | Área 3, cole a URL do `manifest.json`. Cinemeta (catálogo) e OpenSubtitles v3 (legendas) já vêm instalados. |
 | Trackers | Área 3, via Jackett ou Prowlarr, que mantêm os adaptadores de cada site. No Jackett um endereço cobre todos; no Prowlarr é um por indexador (`http://localhost:9696/1/api`). |
 | Magnet ou `.torrent` | Cole no campo de busca ou arraste o arquivo para a janela. |
 
-A tela inicial traz **acervos brasileiros**: 35 filmes de 1913 a 1950 em domínio público, audiolivros do LibriVox, o Acervo da Música Brasileira e selos com licença Creative Commons.
+A tela inicial traz **acervos brasileiros**: 35 filmes de 1913 a 1950 em domínio público, audiolivros do LibriVox, o Acervo da Música Brasileira e selos com licença Creative Commons. **Rádios públicas e podcasts** lista os episódios recentes.
 
 O filtro **ordem** classifica por avaliação (notas do Internet Archive e curtidas do PeerTube, ponderadas pela quantidade) ou por popularidade. Fontes sem avaliação ficam no fim.
 
 Tela Brasil, Spcine Play, Sesc Digital e Itaú Cultural Play são boas opções gratuitas de cinema nacional, mas só funcionam no site ou app delas.
 
-Addons que devolvem link direto (HTTP) em vez de torrent só tocam no Kodi; não são baixados.
+EduPlay e podcasts são baixados por HTTP, sem torrent, com pausa e retomada. O limite de download vale separadamente para HTTP e para torrents.
+
+Addons que devolvem link direto em vez de torrent só tocam no Kodi; não são baixados.
 
 ## Aplicativo
 
@@ -84,7 +88,8 @@ Dá para assistir enquanto baixa: as peças do trecho em reprodução têm prior
 
 ## Limites conhecidos
 
-- Baixar do Internet Archive e do PeerTube depende da velocidade do servidor de cada item, e alguns são lentos.
+- A EduPlay não informa o idioma falado; o português aparece como **provável**.
+- Baixar do Internet Archive, da EduPlay e do PeerTube depende da velocidade do servidor de cada item, e alguns são lentos.
 - O Archive às vezes altera arquivos auxiliares depois de criar o torrent. Nesse caso o omatorrent completa o vídeo por HTTP e confere o arquivo inteiro com o MD5 publicado.
 
 ## Segurança

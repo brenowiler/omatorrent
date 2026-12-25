@@ -14,6 +14,7 @@ from aiohttp import web
 from . import kodi, lang
 from .collections import COLLECTIONS
 from .config import Config
+from .direct import Direct
 from .engine import Engine, EngineError
 from .sources import SourceError, Sources, read_limited
 
@@ -29,6 +30,7 @@ class App:
     def __init__(self, cfg):
         self.cfg = cfg
         self.engine = Engine(cfg, self.auto_subtitles)
+        self.direct = Direct(cfg, self.auto_subtitles)
         self.token = secrets.token_hex(16)  # só leitura de /media, para o ffprobe local
 
     # ---------- infraestrutura ----------
@@ -62,8 +64,12 @@ class App:
         self.engine.fetch = self.fetch_range
         self.engine.archive_hashes = self.sources.archive_hashes
         self.engine.stream_source = self.stream_source
+        self.direct.http, self.direct.resolve = self.http, self.sources.eduplay_url
+        self.direct.stream_source = self.stream_source
         await self.engine.start()
+        await self.direct.start()
         yield
+        await self.direct.stop()
         await self.engine.stop()
         await self.http.close()
 
@@ -128,8 +134,9 @@ class App:
         return web.json_response({"titles": t, "releases": r, "errors": e1 + e2})
 
     async def collection(self, request):
-        items = await self.sources.collection(request.match_info["name"])
-        return web.json_response({"titles": [], "releases": items, "errors": []})
+        name = request.match_info["name"]
+        items, errors = await self.sources.radios() if name == "radios" else (await self.sources.collection(name), [])
+        return web.json_response({"titles": [], "releases": items, "errors": errors})
 
     async def meta(self, request):
         return web.json_response(await self.sources.meta(self.kind(request), request.query["id"]))
@@ -145,8 +152,11 @@ class App:
         return web.json_response({"subs": [self.sources.remember(x) for x in items], "errors": errors})
 
     # ---------- torrents ----------
+    def owner(self, key):
+        return self.direct if key in self.direct.torrents else self.engine
+
     async def state(self, _):
-        torrents = [self.engine.snapshot(t) for t in self.engine.torrents.values()]
+        torrents = [e.snapshot(t) for e in (self.engine, self.direct) for t in e.torrents.values()]
         disk = shutil.disk_usage(self.cfg.downloads)
         return web.json_response({"torrents": sorted(torrents, key=lambda t: -t["added"]),
                                   "down": sum(t["down"] for t in torrents), "up": sum(t["up"] for t in torrents),
@@ -168,6 +178,9 @@ class App:
             meta |= {"name": item["name"], "file": link.get("file"), "webseed": item.get("webseed", False),
                      "captions": link.get("captions", "")}
             meta["kind"] = meta["kind"] or item.get("kind", "")
+            if "http" in link:
+                t = self.direct.add(link, {**meta, "folder": item.get("folder", "")})
+                return web.json_response({"key": t.key})
             if "hash" in link:
                 source = f"magnet:?xt=urn:btih:{link['hash']}" + "".join(
                     "&tr=" + quote(x, safe="") for x in link["trackers"])
@@ -186,15 +199,16 @@ class App:
     async def action(self, request):
         key, action = request.match_info["key"], request.match_info["action"]
         body = await request.json()
-        t = self.engine.find(key)
+        engine = self.owner(key)
+        t = engine.find(key)
         if action == "pause":
-            self.engine.pause(key)
+            engine.pause(key)
         elif action == "resume":
-            self.engine.resume(key)
+            engine.resume(key)
         elif action == "remove":
-            self.engine.remove(key, files=body.get("files") is True)
+            engine.remove(key, files=body.get("files") is True)
         elif action == "files":
-            self.engine.select(key, {int(i) for i in body["wanted"]})
+            engine.select(key, {int(i) for i in body["wanted"]})
         elif action == "subtitle":
             await self.fetch_subtitle(t, self.sources.items[body["id"]])
         else:
@@ -205,7 +219,7 @@ class App:
         async with self.http.get(item["link"]["url"]) as r:
             if r.status != 200:
                 raise SourceError(f"legenda indisponível (HTTP {r.status})")
-            return self.engine.save_subtitle(t, item["lang"], await read_limited(r))
+            return self.owner(t.key).save_subtitle(t, item["lang"], await read_limited(r))
 
     async def auto_subtitles(self, t):
         """Assim que os arquivos são conhecidos, baixa as legendas preferidas."""
@@ -213,7 +227,7 @@ class App:
         if m["subs"]:
             return
         if m.get("captions"):
-            found = await self.sources.captions(m["captions"])
+            found = m["captions"] if isinstance(m["captions"], list) else await self.sources.captions(m["captions"])
             for s in found:  # o PeerTube não separa Brasil de Portugal
                 if s["lang"] == "pt" and "pt-BR" in self.cfg["sub_langs"]:
                     s["lang"] = "pt-BR"
@@ -241,9 +255,10 @@ class App:
                   for i, (url, m, err) in enumerate(await self.sources.addons())]
         c = self.cfg
         return web.json_response({
-            **{k: c[k] for k in ("theme", "audio", "subs", "sub_langs", "archive", "peertube", "down_kib", "up_kib", "ratio",
+            **{k: c[k] for k in ("theme", "audio", "subs", "sub_langs", "archive", "peertube", "eduplay", "podcasts", "down_kib", "up_kib", "ratio",
                                  "public_url", "trackers")},
-            "collections": [{"id": k, "name": v[0], "about": v[1]} for k, v in COLLECTIONS.items()],
+            "collections": [{"id": k, "name": v[0], "about": v[1]} for k, v in COLLECTIONS.items()] + [
+                {"id": "radios", "name": "Rádios públicas e podcasts", "about": "Episódios recentes de Rádio Senado, Rádio USP, Podcast Unesp e dos que você adicionar"}],
             "addons": addons, "languages": lang.NAMES,
             "torznab": [{"n": i, "name": t["name"], "host": urlsplit(t["url"]).netloc} for i, t in enumerate(c["torznab"])],
             "kodi": {"url": c["kodi"]["url"], "user": c["kodi"]["user"], "has_password": bool(c["kodi"]["password"])},
@@ -259,7 +274,7 @@ class App:
             new["sub_langs"] = [x for x in lang.NAMES if x in b["sub_langs"]]
         if "theme" in b:
             new["theme"] = str(b["theme"])[:40]
-        for k in ("archive", "peertube"):
+        for k in ("archive", "peertube", "eduplay"):
             if k in b:
                 new[k] = bool(b[k])
         for k in ("down_kib", "up_kib"):
@@ -269,6 +284,9 @@ class App:
             new["ratio"] = max(0.0, float(b["ratio"]))
         if "trackers" in b:
             new["trackers"] = [x.strip() for x in b["trackers"] if x.strip().startswith(("udp://", "http://", "https://"))][:100]
+        if "podcasts" in b:
+            urls = [x.strip() for x in b["podcasts"] if x.strip().startswith(("http://", "https://"))]
+            new["podcasts"] = list(dict.fromkeys(urls))[:60]
         if "public_url" in b:
             new["public_url"] = self.http_url(b["public_url"], empty=True)
         if "kodi" in b:
@@ -326,9 +344,10 @@ class App:
             if b.get("id"):
                 url = self.sources.items[b["id"]]["link"]["stream"]
             else:
-                t = self.engine.find(b["key"])
+                engine = self.owner(b["key"])
+                t = engine.find(b["key"])
                 files = {i: p for i, p, *_ in t.files()}
-                main = self.engine.main_file(t)
+                main = engine.main_file(t)
                 path = files[int(b["file"])] if b.get("file") is not None else main and main[1]
                 if not path:
                     raise EngineError("ainda não há arquivo de mídia para tocar")
@@ -347,7 +366,7 @@ class App:
             raise web.HTTPNotFound
         if any(p.startswith(".") for p in path.relative_to(root).parts) or path.name.endswith(kodi.HIDDEN):
             raise web.HTTPNotFound
-        pending = self.engine.pending()
+        pending = self.engine.pending() | self.direct.pending()
         if path in pending:
             return await self.stream(request, path, *pending[path])
         if path.is_file():
@@ -385,7 +404,7 @@ class App:
         if request.method == "HEAD":
             return resp
         try:
-            async for chunk in self.engine.read(t, index, start, end):
+            async for chunk in self.owner(t.key).read(t, index, start, end):
                 await resp.write(chunk)
         except (EngineError, TimeoutError, ConnectionError):
             # Cabeçalho já enviado: derruba a conexão para o player tentar de novo.

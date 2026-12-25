@@ -64,7 +64,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
 
         self.env = {"OMAT_CONFIG_DIR": str(base / "cfg"), "OMAT_DOWNLOADS": str(base / "dl"), "OMAT_BT_PORT": "16881"}
         cfg = Config(self.env)
-        cfg.update(archive=False, peertube=False, addons=[self.base + "/a/manifest.json"], trackers=[])
+        cfg.update(archive=False, peertube=False, eduplay=False, podcasts=[], addons=[self.base + "/a/manifest.json"], trackers=[])
         await self.launch(cfg)
 
     async def launch(self, cfg):

@@ -47,6 +47,21 @@ class PeerTube(unittest.TestCase):
         self.assertEqual(fold("Documentário AÇÃO"), "documentario acao")
 
 
+class EduPlay(unittest.TestCase):
+    def test_converted_file_and_captions(self):
+        sources = Sources(DEFAULTS, None)
+        cdn = "https://cdn.example.org/"
+        r = sources.eduplay_release(
+            {"id": 5, "name": "Batalá", "institution": {"name": "UnB"}, "mediaInfo": {"subtitles": {
+                "portugues": {"filePath": cdn + "a.vtt"}, "ingles": {"filePath": "http://10.0.0.1/b.vtt"}}}},
+            [{"id": 1, "url": cdn + "o.mov", "fileFormat": "MOV", "frameHeight": 1080, "isOriginal": True},
+             {"id": 2, "url": cdn + "c.mp4", "fileFormat": "MP4", "frameHeight": 720, "isOriginal": False, "fileSize": 9}])
+        link = sources.items[r["id"]]["link"]
+        self.assertEqual((link["http"], link["ext"], link["ref"]), (cdn + "c.mp4", ".mp4", "5/2"))
+        self.assertEqual((r["subs"], r["quality"], r["audio"], r["guess"]), (["pt-BR"], "720p", ["pt-BR"], True))
+        self.assertIsNone(sources.eduplay_release({"id": 5, "name": "x"}, []))
+
+
 class Catalogue(unittest.TestCase):
     def test_films_are_old_enough_for_the_public_domain(self):
         self.assertEqual(len(collections.FILMS), len(set(collections.FILMS)))

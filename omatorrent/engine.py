@@ -16,7 +16,7 @@ from .config import write_private
 
 VIDEO = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".webm", ".ogv", ".mpg", ".mpeg", ".ts", ".m2ts", ".wmv"}
 AUDIO = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".wma", ".ape"}
-FOLDERS = {"movie": "Filmes", "series": "Series", "audio": "Musica"}
+FOLDERS = {"movie": "Filmes", "series": "Series", "audio": "Musica", "video": "Videos", "podcast": "Podcasts"}
 READAHEAD = 16 << 20
 ARCHIVE = "https://archive.org/download/"
 
@@ -84,6 +84,7 @@ class Torrent:
 class Engine:
     def __init__(self, cfg, on_ready=None):
         self.cfg = cfg
+        self.state = cfg.state
         self.fetch = None  # corrotina (url, início, tamanho) -> bytes
         self.archive_hashes = None  # corrotina (item) -> {arquivo: md5}
         self.stream_source = None  # caminho -> argumentos do ffprobe para ler um arquivo incompleto
@@ -104,7 +105,7 @@ class Engine:
             "strict_end_game_mode": False,
         })
         self.apply_limits()
-        for f in sorted(self.cfg.state.glob("*.json")):
+        for f in sorted(self.state.glob("*.json")):
             try:
                 self.restore(f)
             except Exception as e:
@@ -135,6 +136,7 @@ class Engine:
             if not t.cancelled() and t.exception():
                 print(f"erro em segundo plano: {t.exception()!r}")
         task.add_done_callback(done)
+        return task
 
     async def stop(self):
         for t in list(self.tasks):
@@ -157,7 +159,7 @@ class Engine:
             t.handle.save_resume_data(lt.torrent_handle.save_info_dict)
 
     def save_meta(self, t):
-        write_private(self.cfg.state / f"{t.key}.json", json.dumps(t.meta, ensure_ascii=False).encode())
+        write_private(self.state / f"{t.key}.json", json.dumps(t.meta, ensure_ascii=False).encode())
 
     async def loop(self):
         tick = 0
@@ -198,7 +200,7 @@ class Engine:
                     if not t.meta["tracks"]:
                         self.spawn(self.probe(t))
             elif isinstance(a, lt.save_resume_data_alert):
-                write_private(self.cfg.state / f"{t.key}.fastresume", lt.write_resume_data_buf(a.params))
+                write_private(self.state / f"{t.key}.fastresume", lt.write_resume_data_buf(a.params))
                 self.saving.discard(t.key)
             elif isinstance(a, lt.save_resume_data_failed_alert):
                 self.saving.discard(t.key)
@@ -315,7 +317,7 @@ class Engine:
                 for f in waiting:
                     f.cancel()
         for suffix in (".json", ".fastresume"):
-            (self.cfg.state / (key + suffix)).unlink(missing_ok=True)
+            (self.state / (key + suffix)).unlink(missing_ok=True)
         if files:
             for s in t.meta["subs"]:
                 Path(s["path"]).unlink(missing_ok=True)

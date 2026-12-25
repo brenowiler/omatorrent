@@ -1,6 +1,7 @@
 """Fontes de busca: addons do Stremio, Torznab (Jackett/Prowlarr) e Internet Archive."""
 import asyncio
 import hashlib
+import html
 import ipaddress
 import json
 import re
@@ -8,6 +9,7 @@ import time
 import unicodedata
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
+from email.utils import parsedate_to_datetime
 from urllib.parse import quote, urljoin, urlsplit
 
 from aiohttp import ClientError, ClientTimeout
@@ -17,6 +19,9 @@ from .collections import COLLECTIONS
 
 KINDS = {"movie": "2000", "series": "5000", "audio": "3000", "all": "2000,5000,3000"}
 MAX_BODY = 16 << 20
+FEED_TTL = 1800
+EDUPLAY = "https://eduplay.rnp.br/api/v1/"
+EDUPLAY_SUBS = {"portugues": "pt-BR", "ingles": "en", "espanhol": "es"}
 AI_GENERATED = 4  # valor de aiUsage no PeerTube
 
 
@@ -73,6 +78,7 @@ def to_int(value):
 class Sources:
     def __init__(self, cfg, http):
         self.cfg, self.http = cfg, http
+        self.feeds = {}  # url -> (validade, episódios)
         self.manifests = {}  # url -> (expira, manifest)
         # Links ficam no servidor (podem conter chave de API); o navegador só vê o id.
         self.items = OrderedDict()
@@ -259,6 +265,10 @@ class Sources:
             jobs.append(("Internet Archive", self.archive(query, kind, audio, title, year)))
         if self.cfg["peertube"] and not title and kind != "series":  # filmes de catálogo não estão lá
             jobs.append(("PeerTube", self.peertube(query, kind, audio)))
+        if self.cfg["eduplay"] and not title and kind in ("all", "movie"):
+            jobs.append(("EduPlay", self.eduplay(query)))
+        if not title and kind in ("all", "audio"):
+            jobs += [(self.feed_name(u), self.podcast(u, query)) for u in self.cfg["podcasts"]]
         queries = [query]
         if "pt-BR" in (audio, subs):  # nomes brasileiros trazem o idioma por extenso
             queries.append(query + (" dublado" if audio == "pt-BR" else " legendado"))
@@ -360,7 +370,7 @@ class Sources:
             base = "https://" + urlsplit(v["url"]).netloc
             try:
                 url = f"{base}/api/v1/videos/{quote(str(v['uuid']))}"
-                return self.peertube_release(v, await self.get_json(url, timeout=ClientTimeout(total=8)), url)
+                return self.peertube_release(v, await self.get_json(url, timeout=ClientTimeout(total=5)), url)
             except (SourceError, ClientError, TimeoutError, AttributeError, KeyError, TypeError):
                 return None  # instância fora do ar ou de versão incompatível não afeta as demais
         return [r for r in await asyncio.gather(*(detail(v) for v in found[:20])) if r]
@@ -396,6 +406,113 @@ class Sources:
         return [{"link": {"url": c.get("fileUrl") or urljoin(host, c["captionPath"])},
                  "lang": lang.normalize((c.get("language") or {}).get("id")) or "", "name": "", "source": "PeerTube"}
                 for c in data.get("data") or [] if c.get("fileUrl") or c.get("captionPath")]
+
+    # ---------- EduPlay ----------
+    async def eduplay(self, query):
+        """Vídeos de universidades na plataforma da RNP. Só entram os que a instituição liberou para download."""
+        data = await self.get_json(EDUPLAY + "videos", params={"term": query, "quantity": "50"})
+        slots = asyncio.Semaphore(8)
+
+        async def detail(v):
+            try:
+                async with slots:
+                    url, limit = f"{EDUPLAY}videos/{int(v['id'])}", ClientTimeout(total=5)
+                    d = await self.get_json(url, timeout=limit)
+                    if d.get("downloadable") is not True or d.get("requiredAuthentication"):
+                        return None
+                    return self.eduplay_release(d, json.loads(await self.get(url + "/download-versions", timeout=limit)))
+            except (SourceError, ClientError, TimeoutError, AttributeError, KeyError, TypeError, ValueError):
+                return None
+        # "external" são registros de outros portais, sem arquivo na EduPlay.
+        found = [v for v in data.get("contents") or [] if not v.get("external")]
+        return [r for r in await asyncio.gather(*(detail(v) for v in found)) if r]
+
+    def eduplay_release(self, d, versions):
+        height = lambda v: to_int(v.get("frameHeight"))  # noqa: E731
+        files = [v for v in versions if public_https(v.get("url")) and v.get("fileFormat")]
+        if not files:
+            return None
+        # O arquivo original costuma ser enorme; a versão convertida toca em qualquer aparelho.
+        best = max(files, key=lambda v: (not v.get("isOriginal"), height(v) <= 1080, height(v)))
+        captions = [{"link": {"url": s["filePath"]}, "lang": EDUPLAY_SUBS[name], "name": "", "source": "EduPlay"}
+                    for name, s in ((d.get("mediaInfo") or {}).get("subtitles") or {}).items()
+                    if name in EDUPLAY_SUBS and public_https(s.get("filePath"))]
+        where = (d.get("institution") or {}).get("name")
+        item = self.release(
+            d["name"], "EduPlay" + (f": {where}" if where else ""),
+            {"http": best["url"], "ext": "." + best["fileFormat"].lower(), "ref": f"{d['id']}/{best['id']}", "captions": captions},
+            size=to_int(best.get("fileSize")), subs={c["lang"] for c in captions}, popularity=to_int(d.get("qtAccess")),
+            hosted=True, kind="video")
+        if not item["audio"]:  # a plataforma não informa o idioma falado
+            item |= {"audio": ["pt-BR"], "guess": True}
+        return {**item, "quality": f"{height(best)}p" if height(best) else ""}
+
+    async def eduplay_url(self, ref):
+        """Os endereços do CDN expiram: pede um novo a cada tentativa."""
+        video, version = ref.split("/")
+        for v in json.loads(await self.get(f"{EDUPLAY}videos/{int(video)}/download-versions")):
+            if str(v.get("id")) == version and public_https(v.get("url")):
+                return v["url"]
+        raise SourceError("o vídeo não está mais disponível para download")
+
+    # ---------- podcasts ----------
+    @staticmethod
+    def feed_name(url):
+        parts = urlsplit(url)
+        return f"podcast {parts.netloc}{parts.path}"
+
+    async def feed(self, url):
+        until, items = self.feeds.get(url, (0, None))
+        if time.monotonic() < until:
+            return items
+        try:
+            root = ET.fromstring(await self.get(url, timeout=ClientTimeout(total=12)))
+        except ET.ParseError:
+            raise SourceError("o endereço não é um feed RSS") from None
+        text = lambda node, tag: (node.findtext(tag) or "").strip()  # noqa: E731
+        channel = root.find("channel")
+        if channel is None:
+            raise SourceError("o endereço não é um feed RSS")
+        spoken, items = lang.normalize(text(channel, "language")), []
+        for x in channel.iter("item"):
+            enc = x.find("enclosure")
+            link = enc.get("url", "") if enc is not None else ""
+            ext = re.search(r"\.(mp3|m4a|ogg|opus|aac|flac|mp4|m4v)$", urlsplit(link).path, re.I)
+            kind = (enc.get("type") or "") if enc is not None else ""
+            ext = ext[0].lower() if ext else {"audio/mpeg": ".mp3", "audio/mp4": ".m4a", "audio/x-m4a": ".m4a"}.get(kind)
+            if not ext or not link.startswith(("http://", "https://")) or not text(x, "title"):
+                continue
+            try:
+                date = parsedate_to_datetime(text(x, "pubDate")).strftime("%Y-%m-%d")
+            except ValueError:
+                date = ""
+            items.append({
+                "title": html.unescape(text(x, "title")), "show": html.unescape(text(channel, "title")), "date": date,
+                "about": fold(html.unescape(re.sub(r"<[^>]*>", " ", text(x, "description")))),
+                "link": {"http": link, "ext": ext}, "size": to_int(enc.get("length")), "lang": spoken})
+        self.feeds[url] = (time.monotonic() + FEED_TTL, items)
+        return items
+
+    def episode(self, x):
+        name = f"{x['date']} {x['title']}".strip()
+        return self.release(name, x["show"], x["link"], size=x["size"] if x["size"] > 10_000 else 0,
+                            audio={x["lang"]} if x["lang"] else (), hosted=True, kind="podcast", folder=x["show"])
+
+    async def podcast(self, url, query):
+        words = fold(query).split()
+        hits = []
+        for x in await self.feed(url):
+            title = fold(x["title"] + " " + x["show"])
+            if all(re.search(rf"\b{re.escape(w)}", title + " " + x["about"]) for w in words):
+                hits.append((not all(w in title for w in words), x))
+        return [self.episode(x) for _, x in sorted(hits, key=lambda h: h[0])[:20]]
+
+    async def radios(self):
+        async def latest(url):
+            return (await self.feed(url))[:12]
+        found, errors = await self.gather([(self.feed_name(u), latest(u)) for u in self.cfg["podcasts"]])
+        unique = {x["link"]["http"]: x for x in found}
+        return [self.episode(x) for x in sorted(unique.values(), key=lambda x: x["date"], reverse=True)], errors
 
     async def torrent(self, url):
         """Baixa um .torrent; indexadores podem redirecionar para um magnet."""

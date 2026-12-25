@@ -1,4 +1,4 @@
-"""Acervos brasileiros de uso livre, todos hospedados no Internet Archive.
+"""Acervos brasileiros de uso livre no Internet Archive e feeds de rádios públicas.
 
 Os filmes são escolhidos um a um: obras audiovisuais caem em domínio público no Brasil 70 anos
 após a divulgação (Lei 9.610/98, art. 44), e a lista para em 1950. A busca livre por "cinema
@@ -32,3 +32,13 @@ COLLECTIONS = {
     "netlabels": ("Selos independentes", "Música brasileira lançada com licença Creative Commons",
                   "collection:netlabels AND subject:(brasil OR brazil OR brazilian) AND licenseurl:*creativecommons*"),
 }
+
+# Feeds oficiais de rádios públicas e universitárias, com o áudio completo de cada episódio.
+SENADO = "https://www12.senado.leg.br/radio/1/%s/podcast.xml"
+FEEDS = [SENADO % x for x in (
+    "autores-e-livros", "curta-musical", "capitulo-rock", "reportagem-especial", "radio-senado-entrevista", "sustentabilismo",
+    "audiobook-arquivo-s-2013-o-senado-na-historia-do-brasil-1",
+    "audiobook-arquivo-s-2013-o-senado-na-historia-do-brasil-volumes-6-a-10",
+    "decantando-a-independencia-2013-dialogos-em-prosa-verso-e-melodia", "itinerarios-da-independencia",
+    "senado-200-anos-a-historia-passa-por-aqui")] + [
+    "https://jornal.usp.br/feed/podcast", "https://jornal.usp.br/editorias/radio-usp/feed/", "https://podcast.unesp.br/rss"]

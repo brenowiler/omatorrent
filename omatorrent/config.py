@@ -3,6 +3,8 @@ import json
 import os
 from pathlib import Path
 
+from .collections import FEEDS
+
 # Trackers públicos de anúncio: ajudam magnets a achar peers. Não são usados em
 # arquivos .torrent, para nunca vazar um torrent de tracker privado.
 TRACKERS = [
@@ -21,6 +23,8 @@ DEFAULTS = {
     "sub_langs": ["pt-BR"],  # legendas baixadas automaticamente
     "archive": True,
     "peertube": True,
+    "eduplay": True,
+    "podcasts": FEEDS,  # endereços RSS
     "addons": [
         "https://v3-cinemeta.strem.io/manifest.json",
         "https://opensubtitles-v3.strem.io/manifest.json",
