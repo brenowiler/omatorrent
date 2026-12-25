@@ -1,0 +1,65 @@
+import re
+import unittest
+from pathlib import Path
+
+from omatorrent import collections
+from omatorrent.config import DEFAULTS
+from omatorrent.sources import Sources, fold, public_https
+
+URL = "https://tube.example.org/api/v1/videos/u1"
+
+
+def video(**kw):
+    return {"uuid": "u1", "name": "Aula de história", "url": "https://tube.example.org/videos/watch/u1",
+            "language": {"id": "pt"}, "captionLanguages": ["pt-BR"], "likes": 9, "dislikes": 1, "views": 50, **kw}
+
+
+def file(height, **kw):
+    return {"torrentUrl": f"https://tube.example.org/{height}.torrent", "size": height, "resolution": {"id": height}, **kw}
+
+
+class PeerTube(unittest.TestCase):
+    def setUp(self):
+        self.sources = Sources(DEFAULTS, None)
+
+    def link(self, item):
+        return self.sources.items[item["id"]]["link"]
+
+    def test_best_file_and_declared_data(self):
+        r = self.sources.peertube_release(video(), {"files": [file(480), file(1080), file(2160)]}, URL)
+        self.assertEqual(self.link(r), {"url": "https://tube.example.org/1080.torrent", "captions": URL + "/captions"})
+        self.assertEqual((r["audio"], r["subs"], r["quality"], r["rating"], r["votes"]), (["pt"], ["pt-BR"], "1080p", 4.5, 10))
+
+    def test_silent_torrents_are_avoided(self):
+        hls = {"files": [], "streamingPlaylists": [{"playlistUrl": "https://tube.example.org/m.m3u8", "files": [
+            file(1080, hasAudio=False), file(0, hasVideo=False)]}]}
+        r = self.sources.peertube_release(video(captionLanguages=[]), hls, URL)
+        self.assertTrue(r["direct"])
+        self.assertEqual(self.link(r), {"stream": "https://tube.example.org/m.m3u8"})
+        self.assertIsNone(self.sources.peertube_release(video(), {"files": []}, URL))
+
+    def test_index_cannot_point_to_the_local_network(self):
+        self.assertTrue(public_https("https://tube.example.org/x"))
+        for bad in ("http://tube.example.org", "https://192.168.0.1/x", "https://[::1]/", "https://roteador/", "https://nas.lan/", None):
+            self.assertFalse(public_https(bad), bad)
+
+    def test_fold(self):
+        self.assertEqual(fold("Documentário AÇÃO"), "documentario acao")
+
+
+class Catalogue(unittest.TestCase):
+    def test_films_are_old_enough_for_the_public_domain(self):
+        self.assertEqual(len(collections.FILMS), len(set(collections.FILMS)))
+        for ident in collections.FILMS:
+            year = re.search(r"19[0-5]\d", ident)
+            self.assertTrue(year and int(year[0]) <= 1950, ident)
+
+    def test_service_worker_does_not_cache_data(self):
+        sw = (Path(__file__).parent.parent / "omatorrent/web/sw.js").read_text()
+        shell = re.search(r"SHELL = \[(.*?)\]", sw)[1]
+        self.assertNotIn("api", shell)
+        self.assertNotIn("media", shell)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,5 +1,6 @@
 """Fluxo completo sem internet: addon, Torznab, web seed e legenda são servidos localmente."""
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -63,7 +64,7 @@ class Flow(unittest.IsolatedAsyncioTestCase):
 
         self.env = {"OMAT_CONFIG_DIR": str(base / "cfg"), "OMAT_DOWNLOADS": str(base / "dl"), "OMAT_BT_PORT": "16881"}
         cfg = Config(self.env)
-        cfg.update(archive=False, addons=[self.base + "/a/manifest.json"], trackers=[])
+        cfg.update(archive=False, peertube=False, addons=[self.base + "/a/manifest.json"], trackers=[])
         await self.launch(cfg)
 
     async def launch(self, cfg):
@@ -144,6 +145,36 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await asyncio.sleep(2.5)
         self.assertEqual([p.name for p in self.app.cfg.downloads.rglob("*")], ["Series"])
 
+    async def test_archive_item_with_rewritten_neighbour(self):
+        """Vizinho alterado após o torrent: o vídeo é concluído e conferido pelo MD5."""
+        folder = Path(self.tmp.name) / "ia/item"
+        folder.mkdir(parents=True)
+        data = {"v.mp4": os.urandom(100_000), "meta.xml": b"x" * 9_000}
+        for name, content in data.items():
+            (folder / name).write_bytes(content)
+        fs = lt.file_storage()
+        for name, content in data.items():
+            fs.add_file("item/" + name, len(content))
+        c = lt.create_torrent(fs, 65536, flags=lt.create_torrent.v1_only)
+        lt.set_piece_hashes(c, str(folder.parent))
+        data["meta.xml"] = b"y" * 9_000
+
+        async def fetch(url, start, size):
+            return data[url.rsplit("/", 1)[1]][start:start + size]
+
+        async def hashes(item):
+            return {"v.mp4": hashlib.md5(data["v.mp4"]).hexdigest()}
+        engine = self.app.engine
+        engine.fetch, engine.archive_hashes = fetch, hashes
+        t = engine.add(lt.bencode(c.generate()), {"webseed": True, "kind": "movie"})
+        while "checking" in str(t.handle.status().state):
+            await asyncio.sleep(0.05)
+        t.handle.add_piece(0, data["v.mp4"][:65536], 0)
+        done = await self.until(lambda x: x["state"] == "semeando")
+        self.assertEqual(done["progress"], 1)
+        served = await self.client.get("/media/Filmes/item/v.mp4")
+        self.assertEqual(await served.read(), data["v.mp4"])
+
     async def test_pieces_shared_by_two_files(self):
         """Peças de fronteira do Internet Archive chegam por HTTP e passam pelo hash."""
         folder = Path(self.tmp.name) / "ia/item"
@@ -215,6 +246,10 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         await self.post("torrents", {"id": "naoexiste"}, 400)
         self.app.cfg.password = "çenha"
         self.assertEqual((await self.client.get("/media/")).status, 401)
+        for path in ("/", "/api/settings", "/sw.js", "/static/app.js"):
+            self.assertEqual((await self.client.get(path)).status, 401, path)
+        for path in ("/manifest.webmanifest", "/static/icon-192.png"):  # o sistema baixa sem senha
+            self.assertEqual((await self.client.get(path)).status, 200, path)
         import base64
         auth = "Basic " + base64.b64encode("kodi:çenha".encode()).decode()
         self.assertEqual((await self.client.get("/media/", headers={"Authorization": auth})).status, 200)

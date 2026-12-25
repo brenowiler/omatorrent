@@ -20,6 +20,7 @@ DEFAULTS = {
     "subs": "pt-BR",
     "sub_langs": ["pt-BR"],  # legendas baixadas automaticamente
     "archive": True,
+    "peertube": True,
     "addons": [
         "https://v3-cinemeta.strem.io/manifest.json",
         "https://opensubtitles-v3.strem.io/manifest.json",

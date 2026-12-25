@@ -44,14 +44,21 @@ const poster = url => /^https?:/.test(url) ? url : '';
 // ---------- busca ----------
 // pt-BR e pt se equivalem no filtro: muitos releases dizem só "Portuguese".
 const same = (list, want) => list.some(l => l === want || (l.startsWith('pt') && want.startsWith('pt')));
+// Média ponderada: uma única nota 5 não passa à frente de vinte notas 4,5.
+const SORTS = {
+  rating: r => r.votes ? (3 * 3.5 + r.rating * r.votes) / (3 + r.votes) : 0,
+  popularity: r => Math.log1p(r.popularity || 0) + Math.log1p((r.seeds || 0) * 50),
+};
+const count = n => new Intl.NumberFormat('pt-BR', {notation: 'compact'}).format(n);
 function visible(items) {
   const a = $('#f-audio').value, s = $('#f-subs').value, loose = $('#f-unknown').checked;
   const pass = (list, want, multi) => !want || same(list, want) || (loose && (!list.length || multi));
   // Legendas externas (addons) cobrem qualquer release do título escolhido.
   const external = s && S.subs && same(S.subs.map(x => x.lang), s);
   const score = r => (a && same(r.audio, a) ? 2 : 0) + (s && same(r.subs, s) ? 1 : 0);
+  const order = SORTS[$('#f-sort').value] || score;
   return items.filter(r => pass(r.audio, a, r.multi) && (external || pass(r.subs, s, r.multi)))
-    .map((r, i) => [score(r), i, r]).sort((x, y) => y[0] - x[0] || x[1] - y[1]).map(x => x[2]);
+    .map((r, i) => [order(r), i, r]).sort((x, y) => y[0] - x[0] || x[1] - y[1]).map(x => x[2]);
 }
 
 function releaseRow(r) {
@@ -59,7 +66,8 @@ function releaseRow(r) {
     el('span', {class: 't'}, r.name),
     el('span', {class: 'm'},
       el('span', {}, r.source), r.quality && el('span', {}, r.quality), r.size ? el('span', {}, size(r.size)) : null,
-      r.seeds != null && el('span', {class: r.seeds ? 'ok' : 'bad'}, `${r.seeds} seeds`), r.webseed && el('span', {class: 'ok'}, 'servidor direto'),
+      r.seeds != null && el('span', {class: r.seeds ? 'ok' : 'bad'}, `${r.seeds} seeds`), (r.webseed || r.hosted) && el('span', {class: 'ok'}, 'servidor direto'),
+      r.votes ? el('span', {class: 'warn'}, `★ ${r.rating.toFixed(1).replace('.', ',')} (${r.votes})`) : null, r.popularity ? el('span', {}, `${count(r.popularity)} ${r.source.startsWith('PeerTube') ? 'views' : 'downloads'}`) : null,
       el('span', {class: r.audio.length ? 'tag' : ''}, 'áudio ' + (r.audio.map(langName).join(', ') || (r.multi ? 'multi' : '?')) + (r.guess ? ' (provável)' : '')),
       r.subs.length ? el('span', {class: 'tag sub'}, 'leg. ' + r.subs.map(langName).join(', ')) : null,
       r.direct && el('span', {class: 'warn'}, 'link direto: toca no Kodi')));
@@ -76,7 +84,7 @@ function renderResults() {
   if (S.busy) return put('#results', el('p', {class: 'dim'}, 'buscando em todas as fontes…'));
   if (!S.found) {
     return put('#results', el('p', {class: 'dim'}, 'Digite e tecle Enter. Também aceita um link magnet ou .torrent; arquivos .torrent podem ser arrastados para cá.'),
-      !S.cfg.torznab.length && el('p', {class: 'dim'}, 'Por enquanto só o Internet Archive está ligado como fonte de torrents. Conecte Jackett ou Prowlarr na área 3 para buscar nos seus trackers.'));
+      el('h3', {}, 'acervos brasileiros'), S.cfg.collections.map(c => el('button', {class: 'row', onclick: () => browse(c)}, el('span', {class: 't'}, c.name), el('span', {class: 'm'}, c.about))));
   }
   const {titles, releases, errors} = S.found;
   put('#results', errorList(errors),
@@ -84,9 +92,22 @@ function renderResults() {
     titles.length ? el('div', {class: 'titles'}, titles.slice(0, 24).map(t => el('button', {class: 'card nav' + (S.title === t ? ' on' : ''), onclick: run(() => openTitle(t))},
       poster(t.poster) ? el('img', {src: poster(t.poster), alt: '', loading: 'lazy', referrerPolicy: 'no-referrer', onerror: e => e.target.replaceWith(el('div', {class: 'noimg'}, 'sem capa'))}) : el('div', {class: 'noimg'}, 'sem capa'),
       el('span', {}, t.name, el('small', {}, `${t.year} ${t.type === 'series' ? 'série' : 'filme'}`))))) : null,
-    el('h3', {}, 'torrents'), releaseList(releases, 'Nenhum torrent com estes filtros.'));
+    S.found.collection && el('button', {onclick: () => { S.found = null; renderResults(); }}, '← acervos'),
+    el('h3', {}, S.found.collection || 'torrents'), releaseList(releases, 'Nenhum torrent com estes filtros.'));
 }
 
+const load = async (path, extra = {}) => {
+  const ticket = ++S.ticket;
+  Object.assign(S, {busy: true, title: null, meta: null, streams: null, subs: null, episode: null});
+  renderResults(); renderDetail();
+  try {
+    const found = await api(path);
+    if (ticket === S.ticket) S.found = {...found, ...extra};
+  } finally {
+    if (ticket === S.ticket) { S.busy = false; renderResults(); }
+  }
+};
+const browse = run(c => load('collection/' + c.id, {collection: c.name}));
 const search = run(async () => {
   const q = $('#q').value.trim();
   if (!q) return;
@@ -95,21 +116,13 @@ const search = run(async () => {
     $('#q').value = '';
     return added(key);
   }
-  const ticket = ++S.ticket;
-  Object.assign(S, {busy: true, title: null, meta: null, streams: null, subs: null, episode: null});
-  renderResults(); renderDetail();
-  try {
-    const found = await api('search?' + new URLSearchParams({q, type: $('#f-type').value, audio: $('#f-audio').value, subs: $('#f-subs').value}));
-    if (ticket === S.ticket) S.found = found;
-  } finally {
-    if (ticket === S.ticket) { S.busy = false; renderResults(); }
-  }
+  await load('search?' + new URLSearchParams({q, type: $('#f-type').value, audio: $('#f-audio').value, subs: $('#f-subs').value}));
 });
 
 async function openTitle(t) {
   Object.assign(S, {title: t, meta: null, streams: null, subs: null, episode: null});
   renderResults(); renderDetail();
-  $('#w-detail').scrollIntoView({block: 'nearest'});
+  $('#w-detail').scrollIntoView({block: innerWidth > 900 ? 'nearest' : 'start'});
   const meta = await api('meta?' + new URLSearchParams({type: t.type, id: t.id})).catch(() => ({}));
   if (S.title !== t) return;
   S.meta = meta;
@@ -261,6 +274,7 @@ const removable = (name, sub, path, n, cls = 'dim') => el('div', {class: 'line'}
 function renderConfig() {
   const c = S.cfg;
   document.documentElement.dataset.theme = c.theme;
+  $('meta[name=theme-color]').content = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
   put('#addons', el('p', {class: 'dim'}, 'Cole a URL do manifesto de qualquer addon do Stremio. Links stremio:// também servem.'),
     form('instalar addon', [field('URL do manifest.json', {name: 'url', required: true, placeholder: 'https://…/manifest.json'})], d => save('addons', d, 'Addon instalado.')),
     c.addons.map(a => removable(a.name, a.error ? `${a.host}: ${a.error}` : `${a.host}  fornece ${a.resources.join(', ')}`, 'addons', a.n, a.error ? 'bad' : 'dim')));
@@ -270,6 +284,7 @@ function renderConfig() {
     form('testar e adicionar', [field('Nome', {name: 'name', placeholder: 'Jackett'}), field('Endereço torznab', {name: 'url', required: true}), field('Chave de API', {name: 'key', type: 'password', autocomplete: 'off'})], d => save('torznab', d, 'Indexador adicionado.')),
     c.torznab.map(t => removable(t.name, t.host, 'torznab', t.n)),
     el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.archive, onchange: run(e => save('settings', {archive: e.target.checked}))}), el('div', {}, 'Internet Archive', el('div', {class: 'dim'}, 'acervo livre e em domínio público, sem configuração'))),
+    el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.peertube, onchange: run(e => save('settings', {peertube: e.target.checked}))}), el('div', {}, 'PeerTube', el('div', {class: 'dim'}, 'vídeos independentes, com idioma e legendas informados pelo autor'))),
     el('h3', {}, 'trackers de anúncio'), el('p', {class: 'dim'}, 'Somados a links magnet para achar mais peers. Nunca são usados em arquivos .torrent.'),
     form('salvar trackers', [field('Um por linha', {name: 'trackers', rows: 7, value: c.trackers.join('\n')})], d => save('settings', {trackers: d.trackers.split('\n')})));
   put('#kodi', el('h3', {}, 'ver os arquivos no Kodi'), el('p', {}, 'Em Vídeos, Arquivos, Adicionar vídeos, digite este endereço:'), el('p', {}, el('code', {}, c.media_url)),
@@ -279,7 +294,7 @@ function renderConfig() {
       async d => { await save('settings', {kodi: d}); if (d.url) { const k = await api('kodi/test', {}); toast(`Conectado: ${k.name} ${k.version}`); } }),
     el('div', {class: 'acts'}, el('button', {onclick: run(async () => { await api('kodi/scan', {}); toast('O Kodi está atualizando a biblioteca.'); })}, 'atualizar biblioteca')),
     el('h3', {}, 'endereço público'), form('salvar endereço', [field('Só se o Kodi não alcança o endereço acima (Docker, proxy, Tailscale)', {name: 'public_url', value: c.public_url, placeholder: 'http://192.168.0.10:8787'})], d => save('settings', d)));
-  put('#settings', el('h3', {}, 'tema'), el('div', {class: 'acts'}, THEMES.map(t => el('button', {class: t === c.theme ? 'main' : '', onclick: run(() => save('settings', {theme: t}, t))}, t))),
+  put('#settings', installPanel(), el('h3', {}, 'tema'), el('div', {class: 'acts'}, THEMES.map(t => el('button', {class: t === c.theme ? 'main' : '', onclick: run(() => save('settings', {theme: t}, t))}, t))),
     el('h3', {}, 'legendas automáticas'), el('p', {class: 'dim'}, 'Baixadas junto com filmes e séries escolhidos pela lista de títulos.'),
     el('div', {class: 'checks'}, Object.entries(c.languages).map(([k, v]) => el('label', {}, el('input', {type: 'checkbox', checked: c.sub_langs.includes(k), onchange: run(e => save('settings', {sub_langs: e.target.checked ? [...c.sub_langs, k] : c.sub_langs.filter(x => x !== k)}))}), v))),
     el('h3', {}, 'limites'), form('salvar limites', [field('Download em KB/s (0 = livre)', {name: 'down_kib', type: 'number', min: 0, value: c.down_kib}), field('Upload em KB/s (0 = livre)', {name: 'up_kib', type: 'number', min: 0, value: c.up_kib}), field('Parar de semear na proporção (0 = nunca)', {name: 'ratio', type: 'number', min: 0, step: 0.1, value: c.ratio})], d => save('settings', d)),
@@ -289,6 +304,7 @@ function renderConfig() {
 // ---------- menu, atalhos, navegação ----------
 const HINTS = {1: '/ buscar · j k mover · h l janela · Enter baixar', 2: 'j k mover · p Kodi · espaço pausar · x remover', 3: '', 4: ''};
 function go(n) {
+  if (!(n >= 1 && n <= 4)) n = 1;
   S.space = n;
   document.querySelectorAll('.space').forEach((s, i) => s.classList.toggle('on', i + 1 === n));
   document.querySelectorAll('#spaces button').forEach((b, i) => { b.classList.toggle('on', i + 1 === n); b.ariaCurrent = i + 1 === n ? 'page' : null; });
@@ -308,6 +324,7 @@ function openMenu(items, hint) {
   $('#menu-q').focus();
 }
 const mainMenu = () => openMenu([['Buscar', () => { go(1); $('#q').focus(); }], ['Downloads', () => go(2)], ['Fontes: addons e indexadores', () => go(3)], ['Kodi e ajustes', () => go(4)],
+  ...(installEvent ? [['Instalar como aplicativo', install]] : []),
   ['Atualizar biblioteca do Kodi', run(async () => { await api('kodi/scan', {}); toast('O Kodi está atualizando a biblioteca.'); })],
   ...THEMES.map(t => [`Tema: ${t}`, run(() => save('settings', {theme: t}, t))])]);
 
@@ -354,27 +371,63 @@ document.addEventListener('keydown', e => {
   }
 });
 $('#search').addEventListener('submit', e => { e.preventDefault(); search(); });
-for (const id of ['#f-audio', '#f-subs', '#f-unknown']) $(id).addEventListener('change', run(async () => {
+for (const id of ['#f-audio', '#f-subs', '#f-unknown', '#f-sort']) $(id).addEventListener('change', run(async () => {
   renderResults(); renderDetail();
-  if (id !== '#f-unknown') S.cfg = await api('settings', {audio: $('#f-audio').value, subs: $('#f-subs').value});
+  if (id === '#f-audio' || id === '#f-subs') S.cfg = await api('settings', {audio: $('#f-audio').value, subs: $('#f-subs').value});
 }));
 // O idioma também entra na consulta às fontes, então refaz a busca.
-for (const id of ['#f-type', '#f-audio']) $(id).addEventListener('change', () => { if (S.found) search(); });
+for (const id of ['#f-type', '#f-audio']) $(id).addEventListener('change', () => { if (S.found && !S.found.collection) search(); });
 document.querySelectorAll('#spaces button').forEach(b => b.addEventListener('click', () => go(+b.dataset.space)));
 $('#menu-btn').addEventListener('click', mainMenu);
 document.addEventListener('dragover', e => e.preventDefault());
-document.addEventListener('drop', run(async e => {
-  e.preventDefault();
-  for (const f of e.dataTransfer.files) {
-    const data = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = no; r.readAsDataURL(f); });
+async function addFiles(files) {
+  for (const f of files) {
+    const data = await new Promise((ok, no) => { const r = new FileReader(); r.onload = () => ok(r.result.split(',')[1]); r.onerror = () => no(new Error('não consegui ler o arquivo')); r.readAsDataURL(f); });
     await added((await api('torrents', {torrent: data})).key);
   }
-}));
+}
+document.addEventListener('drop', run(async e => { e.preventDefault(); await addFiles(e.dataTransfer.files); }));
+
+// ---------- aplicativo ----------
+let installEvent = null;
+const standalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+async function install() {
+  const e = installEvent;
+  installEvent = null;
+  await e.prompt();
+  renderConfig();
+}
+function installPanel() {
+  if (standalone()) return null;
+  const text = installEvent ? 'Abre em janela própria, com ícone no menu, e recebe links magnet e arquivos .torrent.'
+    : /iPhone|iPad/.test(navigator.userAgent) ? 'No Safari, toque em Compartilhar e depois em Adicionar à Tela de Início.'
+    : isSecureContext ? 'Use a opção de instalar no menu do navegador (Chrome, Chromium, Edge ou Brave).'
+    : 'O navegador só instala aplicativos por HTTPS ou em localhost. Por este endereço ele ainda pode criar um atalho; para instalar no celular, veja "Aplicativo" no README.';
+  return [el('h3', {}, 'aplicativo'), el('p', {class: 'dim'}, text), installEvent && el('div', {class: 'acts'}, el('button', {class: 'main', onclick: run(install)}, 'instalar'))].filter(Boolean);
+}
+addEventListener('beforeinstallprompt', e => { e.preventDefault(); installEvent = e; if (S.cfg) renderConfig(); });
+addEventListener('appinstalled', () => { installEvent = null; if (S.cfg) renderConfig(); });
+// Um link magnet só preenche o campo: qualquer site pode abrir este endereço, quem confirma é a pessoa.
+function receive(url) {
+  const magnet = new URL(url, location).searchParams.get('magnet') || '';
+  if (!magnet.startsWith('magnet:')) return;
+  history.replaceState(null, '', '/');
+  go(1);
+  $('#q').value = magnet;
+  $('#q').focus();
+  toast('Tecle Enter para baixar este link.');
+}
+if ('serviceWorker' in navigator) navigator.serviceWorker.register('/sw.js').catch(() => {});
 const tick = () => $('#clock').textContent = new Date().toLocaleString('pt-BR', {weekday: 'long', hour: '2-digit', minute: '2-digit'});
 
 run(async () => {
-  tick(); setInterval(tick, 10000); go(1);
-  S.cfg = await api('settings');
+  tick(); setInterval(tick, 10000); go(+new URLSearchParams(location.search).get('area') || 1);
+  while (!S.cfg) {
+    try { S.cfg = await api('settings'); } catch {
+      put('#results', el('p', {class: 'warn'}, 'O servidor omatorrent não está respondendo. Tentando de novo…'));
+      await new Promise(ok => setTimeout(ok, 3000));
+    }
+  }
   for (const [id, k] of [['#f-audio', 'audio'], ['#f-subs', 'subs']]) {
     put(id, el('option', {value: ''}, 'qualquer'), Object.entries(S.cfg.languages).map(([v, n]) => el('option', {value: v}, n)));
     $(id).value = S.cfg[k];
@@ -383,4 +436,9 @@ run(async () => {
   await refresh();
   setInterval(() => document.hidden || refresh(), 1500);
   if (innerWidth > 900) $('#q').focus();
+  receive(location.href);
+  window.launchQueue?.setConsumer(run(async p => {
+    if (p.files?.length) await addFiles(await Promise.all(p.files.map(f => f.getFile())));
+    else if (p.targetURL) receive(p.targetURL);
+  }));
 })();

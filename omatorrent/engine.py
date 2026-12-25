@@ -1,5 +1,6 @@
 """Motor BitTorrent: downloads, streaming enquanto baixa, legendas e faixas."""
 import asyncio
+import hashlib
 import json
 import os
 import re
@@ -26,6 +27,11 @@ class EngineError(Exception):
 
 def safe_name(text):
     return re.sub(r'[\x00-\x1f/\\:*?"<>|]+', " ", text).strip(" .")[:120]
+
+
+def md5(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "md5").hexdigest()
 
 
 def pick_files(files, meta):
@@ -79,6 +85,7 @@ class Engine:
     def __init__(self, cfg, on_ready=None):
         self.cfg = cfg
         self.fetch = None  # corrotina (url, início, tamanho) -> bytes
+        self.archive_hashes = None  # corrotina (item) -> {arquivo: md5}
         self.stream_source = None  # caminho -> argumentos do ffprobe para ler um arquivo incompleto
         self.on_ready = on_ready  # corrotina chamada quando os arquivos ficam conhecidos
         self.torrents = {}
@@ -113,6 +120,7 @@ class Engine:
             p = lt.parse_magnet_uri(meta["magnet"])
         p.save_path = meta["path"]
         t = Torrent(f.stem, self.session.add_torrent(p), meta)
+        t.flushed = bool(meta.get("sealed"))
         self.torrents[f.stem] = t
         self.spawn(self.patch(t))
         if not meta["tracks"]:
@@ -199,7 +207,7 @@ class Engine:
         limit = self.cfg["ratio"]
         for t in self.torrents.values():
             s = t.handle.status()
-            if limit and t.flushed and s.is_finished and not t.meta.get("paused") \
+            if limit and t.flushed and not t.meta.get("paused") \
                     and s.all_time_upload >= limit * max(s.total_wanted, 1):
                 self.pause(t.key)
 
@@ -286,7 +294,8 @@ class Engine:
         t = self.find(key)
         if not t.info:
             raise EngineError("ainda buscando os metadados")
-        t.flushed = False
+        t.flushed = t.meta["sealed"] = False
+        self.save_meta(t)
         t.handle.prioritize_files([4 if i in want else 0 for i in range(t.info.num_files())])
         t.handle.flush_cache()
         self.save_resume(t)
@@ -333,40 +342,96 @@ class Engine:
         t.patching = True
         try:
             fs, tries = t.info.files(), {}
-            while self.torrents.get(t.key) is t and not t.handle.status().is_finished:
-                state = str(t.handle.status().state)
-                edges = {t.info.map_file(i, at, 1).piece for i, _, size, prio in t.files() if prio and size
-                         for at in (0, size - 1)}
-                todo = [p for p in sorted(edges) if not t.handle.have_piece(p) and tries.get(p, 0) < 5
-                        and len(t.info.map_block(p, 0, t.info.piece_size(p))) > 1]
-                if "checking" not in state and not t.meta.get("paused"):
-                    if not todo:
+            while self.torrents.get(t.key) is t and not t.handle.status().is_finished and not t.flushed:
+                if t.meta.get("paused") or "checking" in str(t.handle.status().state):
+                    await asyncio.sleep(5)
+                    continue
+                missing = self.missing(t)
+                edges = {p for pieces in missing.values() for p in pieces
+                         if len(t.info.map_block(p, 0, t.info.piece_size(p))) > 1}
+                if not edges:
+                    return
+                todo = [p for p in sorted(edges) if tries.get(p, 0) < 3]
+                for p in todo:
+                    tries[p] = tries.get(p, 0) + 1
+                    try:
+                        data = b""
+                        for s in t.info.map_block(p, 0, t.info.piece_size(p)):
+                            pad = fs.file_flags(s.file_index) & lt.file_storage.flag_pad_file
+                            data += bytes(s.size) if pad else await self.fetch(
+                                ARCHIVE + quote(fs.file_path(s.file_index)), s.offset, s.size)
+                    except Exception:  # rede instável ou arquivo vizinho alterado: tenta de novo
+                        continue
+                    if self.torrents.get(t.key) is not t:
                         return
-                    for p in todo:
-                        tries[p] = tries.get(p, 0) + 1
-                        try:
-                            data = b""
-                            for s in t.info.map_block(p, 0, t.info.piece_size(p)):
-                                pad = fs.file_flags(s.file_index) & lt.file_storage.flag_pad_file
-                                data += bytes(s.size) if pad else await self.fetch(
-                                    ARCHIVE + quote(fs.file_path(s.file_index)), s.offset, s.size)
-                        except Exception as e:  # rede instável: tenta de novo na próxima volta
-                            print(f"peça {p}: {type(e).__name__}")
-                            continue
-                        if self.torrents.get(t.key) is not t:
-                            return
-                        t.handle.add_piece(p, data, 0)
-                await asyncio.sleep(5)
+                    t.handle.add_piece(p, data, 0)
+                    tries[p] = 3  # chegou inteira: se o hash não bater agora, não baterá nunca
+                if not todo and {p for pieces in missing.values() for p in pieces} == edges:
+                    await self.seal(t, missing)
+                    return
+                await asyncio.sleep(3)
         finally:
             t.patching = False
+
+    def missing(self, t):
+        """índice do arquivo pedido -> peças que ainda faltam nele"""
+        out = {}
+        for i, _, size, prio in t.files():
+            if prio and size:
+                first, last = t.info.map_file(i, 0, 1).piece, t.info.map_file(i, size - 1, 1).piece
+                pieces = [p for p in range(first, last + 1) if not t.handle.have_piece(p)]
+                if pieces:
+                    out[i] = pieces
+        return out
+
+    async def seal(self, t, missing):
+        """Conclui um item do Archive cujas peças de fronteira não podem mais ser validadas.
+
+        O Archive reescreve arquivos auxiliares (meta.xml, miniatura) depois de criar o torrent, e a
+        peça que o vídeo divide com eles deixa de bater. Só o trecho do vídeo é buscado, e o arquivo
+        inteiro é conferido com o MD5 publicado pelo Archive.
+        """
+        fs = t.info.files()
+        hashes = await self.archive_hashes(PurePosixPath(fs.file_path(0)).parts[0])
+        t.handle.unset_flags(lt.torrent_flags.auto_managed)
+        t.handle.pause()
+        t.handle.flush_cache()
+        await asyncio.sleep(1)
+        try:
+            for i, pieces in missing.items():
+                path = t.root / fs.file_path(i)
+                for p in pieces:
+                    for s in t.info.map_block(p, 0, t.info.piece_size(p)):
+                        if s.file_index == i:
+                            data = await self.fetch(ARCHIVE + quote(fs.file_path(i)), s.offset, s.size)
+                            path.parent.mkdir(parents=True, exist_ok=True)
+                            with open(os.open(path, os.O_RDWR | os.O_CREAT, 0o644), "r+b") as f:
+                                f.seek(s.offset)
+                                f.write(data)
+                want = hashes.get(fs.file_path(i).split("/", 1)[1])
+                if not want or await asyncio.to_thread(md5, path) != want:
+                    raise EngineError(f"{path.name}: o arquivo não confere com o MD5 do Internet Archive")
+            if self.torrents.get(t.key) is not t:
+                return
+            t.meta["sealed"] = t.flushed = True
+            self.save_meta(t)
+            self.save_resume(t)
+            if not t.meta["tracks"]:
+                self.spawn(self.probe(t))
+        finally:
+            if self.torrents.get(t.key) is t and not t.meta.get("paused"):
+                t.handle.set_flags(lt.torrent_flags.auto_managed)
+                t.handle.resume()
 
     # ---------- consulta ----------
     def snapshot(self, t):
         s = t.handle.status()
         wanted, done = s.total_wanted, s.total_wanted_done
+        if t.meta.get("sealed"):
+            done = wanted
         state = "erro" if s.errc.value() else "pausado" if t.meta.get("paused") else \
             "metadados" if not t.info else "verificando" if "checking" in str(s.state) else \
-            "semeando" if s.is_finished else "na fila" if s.flags & lt.torrent_flags.paused else "baixando"
+            "semeando" if s.is_finished or t.meta.get("sealed") else "na fila" if s.flags & lt.torrent_flags.paused else "baixando"
         progress = t.handle.file_progress() if t.info else []
         return {
             "key": t.key, "name": t.meta["name"], "title": t.meta.get("title", ""), "kind": t.meta.get("kind", ""),
@@ -378,7 +443,7 @@ class Engine:
             "added": t.meta["added"], "tracks": t.meta["tracks"], "probing": t.probing,
             "subs": [{"lang": x["lang"], "name": Path(x["path"]).name} for x in t.meta["subs"]],
             "files": [{"index": i, "path": str(p.relative_to(t.root)), "size": size, "wanted": bool(prio),
-                       "done": progress[i] if i < len(progress) else 0,
+                       "done": size if prio and t.meta.get("sealed") else progress[i] if i < len(progress) else 0,
                        "media": p.suffix.lower() in VIDEO | AUDIO}
                       for i, p, size, prio in t.files()],
         }

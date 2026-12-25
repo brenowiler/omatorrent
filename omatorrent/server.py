@@ -12,6 +12,7 @@ import aiohttp
 from aiohttp import web
 
 from . import kodi, lang
+from .collections import COLLECTIONS
 from .config import Config
 from .engine import Engine, EngineError
 from .sources import SourceError, Sources, read_limited
@@ -19,6 +20,8 @@ from .sources import SourceError, Sources, read_limited
 WEB = Path(__file__).parent / "web"
 MIME = {".mkv": "video/x-matroska", ".ts": "video/mp2t", ".m2ts": "video/mp2t", ".srt": "text/plain",
         ".flac": "audio/flac", ".opus": "audio/ogg", ".avi": "video/x-msvideo", ".ogv": "video/ogg"}
+# Sem dados: o sistema operacional busca estes arquivos sem senha ao instalar o app.
+PUBLIC = ("/manifest.webmanifest", "/static/icon-192.png", "/static/icon-512.png", "/static/icon-maskable.png")
 KINDS = ("all", "movie", "series", "audio")
 
 
@@ -35,7 +38,7 @@ class App:
             return web.json_response({"error": "host não permitido; defina public_url"}, status=403)
         local = request.method == "GET" and request.path.startswith("/media/") \
             and hmac.compare_digest(request.headers.get("X-Omat-Token", "").encode(), self.token.encode())
-        if self.cfg.password and not local:
+        if self.cfg.password and not local and request.path not in PUBLIC:
             given = request.headers.get("Authorization", "").removeprefix("Basic ")
             want = base64.b64encode(f"{self.cfg.user}:{self.cfg.password}".encode()).decode()
             if not hmac.compare_digest(given.encode(), want.encode()):
@@ -57,6 +60,7 @@ class App:
                                           headers={"User-Agent": "omatorrent"})
         self.sources = Sources(self.cfg, self.http)
         self.engine.fetch = self.fetch_range
+        self.engine.archive_hashes = self.sources.archive_hashes
         self.engine.stream_source = self.stream_source
         await self.engine.start()
         yield
@@ -82,12 +86,18 @@ class App:
         r = app.router
         r.add_get("/", lambda _: web.FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"}))
         r.add_static("/static", WEB)
+        # O service worker precisa ficar na raiz para cobrir o app inteiro.
+        r.add_get("/sw.js", lambda _: web.FileResponse(WEB / "sw.js", headers={
+            "Cache-Control": "no-cache", "Content-Type": "text/javascript"}))
+        r.add_get("/manifest.webmanifest", lambda _: web.FileResponse(WEB / "manifest.webmanifest", headers={
+            "Cache-Control": "no-cache", "Content-Type": "application/manifest+json"}))
         r.add_get("/api/state", self.state)
         r.add_get("/api/settings", self.settings)
         r.add_post("/api/settings", self.save_settings)
         r.add_post("/api/addons", self.addons)
         r.add_post("/api/torznab", self.torznab)
         r.add_get("/api/search", self.search)
+        r.add_get("/api/collection/{name}", self.collection)
         r.add_get("/api/meta", self.meta)
         r.add_get("/api/streams", self.streams)
         r.add_get("/api/subtitles", self.subtitles)
@@ -116,6 +126,10 @@ class App:
         (t, e1), (r, e2) = await asyncio.gather(titles(), self.sources.releases(
             q, kind, request.query.get("audio", ""), request.query.get("subs", "")))
         return web.json_response({"titles": t, "releases": r, "errors": e1 + e2})
+
+    async def collection(self, request):
+        items = await self.sources.collection(request.match_info["name"])
+        return web.json_response({"titles": [], "releases": items, "errors": []})
 
     async def meta(self, request):
         return web.json_response(await self.sources.meta(self.kind(request), request.query["id"]))
@@ -151,7 +165,8 @@ class App:
             link = item["link"]
             if "stream" in link:
                 raise EngineError("este resultado é um link direto: use Reproduzir no Kodi")
-            meta |= {"name": item["name"], "file": link.get("file"), "webseed": item.get("webseed", False)}
+            meta |= {"name": item["name"], "file": link.get("file"), "webseed": item.get("webseed", False),
+                     "captions": link.get("captions", "")}
             meta["kind"] = meta["kind"] or item.get("kind", "")
             if "hash" in link:
                 source = f"magnet:?xt=urn:btih:{link['hash']}" + "".join(
@@ -195,9 +210,17 @@ class App:
     async def auto_subtitles(self, t):
         """Assim que os arquivos são conhecidos, baixa as legendas preferidas."""
         m = t.meta
-        if not m.get("media_id") or m.get("kind") not in ("movie", "series") or m["subs"]:
+        if m["subs"]:
             return
-        found, _ = await self.sources.subtitles(m["kind"], m["media_id"])
+        if m.get("captions"):
+            found = await self.sources.captions(m["captions"])
+            for s in found:  # o PeerTube não separa Brasil de Portugal
+                if s["lang"] == "pt" and "pt-BR" in self.cfg["sub_langs"]:
+                    s["lang"] = "pt-BR"
+        elif m.get("media_id") and m.get("kind") in ("movie", "series"):
+            found, _ = await self.sources.subtitles(m["kind"], m["media_id"])
+        else:
+            return
         name = set(m["name"].lower().replace(".", " ").split())
         for code in self.cfg["sub_langs"]:
             # Prefere a legenda cujo release mais se parece com o torrent escolhido.
@@ -218,8 +241,9 @@ class App:
                   for i, (url, m, err) in enumerate(await self.sources.addons())]
         c = self.cfg
         return web.json_response({
-            **{k: c[k] for k in ("theme", "audio", "subs", "sub_langs", "archive", "down_kib", "up_kib", "ratio",
+            **{k: c[k] for k in ("theme", "audio", "subs", "sub_langs", "archive", "peertube", "down_kib", "up_kib", "ratio",
                                  "public_url", "trackers")},
+            "collections": [{"id": k, "name": v[0], "about": v[1]} for k, v in COLLECTIONS.items()],
             "addons": addons, "languages": lang.NAMES,
             "torznab": [{"n": i, "name": t["name"], "host": urlsplit(t["url"]).netloc} for i, t in enumerate(c["torznab"])],
             "kodi": {"url": c["kodi"]["url"], "user": c["kodi"]["user"], "has_password": bool(c["kodi"]["password"])},
@@ -235,8 +259,9 @@ class App:
             new["sub_langs"] = [x for x in lang.NAMES if x in b["sub_langs"]]
         if "theme" in b:
             new["theme"] = str(b["theme"])[:40]
-        if "archive" in b:
-            new["archive"] = bool(b["archive"])
+        for k in ("archive", "peertube"):
+            if k in b:
+                new[k] = bool(b[k])
         for k in ("down_kib", "up_kib"):
             if k in b:
                 new[k] = min(max(0, int(b[k])), 2_000_000)

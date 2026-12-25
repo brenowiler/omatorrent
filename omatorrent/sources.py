@@ -1,17 +1,23 @@
 """Fontes de busca: addons do Stremio, Torznab (Jackett/Prowlarr) e Internet Archive."""
 import asyncio
 import hashlib
+import ipaddress
 import json
 import re
 import time
+import unicodedata
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from urllib.parse import quote, urljoin, urlsplit
 
+from aiohttp import ClientError, ClientTimeout
+
 from . import lang
+from .collections import COLLECTIONS
 
 KINDS = {"movie": "2000", "series": "5000", "audio": "3000", "all": "2000,5000,3000"}
 MAX_BODY = 16 << 20
+AI_GENERATED = 4  # valor de aiUsage no PeerTube
 
 
 class SourceError(Exception):
@@ -35,6 +41,22 @@ def quality(name):
 def size_from(text):
     m = re.search(r"(\d+(?:[.,]\d+)?)\s*([KMGT])i?B\b", text, re.I)
     return int(float(m[1].replace(",", ".")) * 1024 ** (" KMGT".index(m[2].upper()))) if m else 0
+
+
+def fold(text):
+    """Minúsculas sem acento, para comparar buscas."""
+    return "".join(c for c in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(c))
+
+
+def public_https(url):
+    """O índice é aberto: um registro malicioso não pode apontar para a rede local."""
+    parts = urlsplit(str(url or ""))
+    host = parts.hostname or ""
+    try:
+        ipaddress.ip_address(host)
+        return False
+    except ValueError:
+        return parts.scheme == "https" and "." in host and not host.endswith((".local", ".lan", ".internal", ".home", ".arpa"))
 
 
 def episode_tag(season, episode):
@@ -235,6 +257,8 @@ class Sources:
         jobs = []
         if self.cfg["archive"]:
             jobs.append(("Internet Archive", self.archive(query, kind, audio, title, year)))
+        if self.cfg["peertube"] and not title and kind != "series":  # filmes de catálogo não estão lá
+            jobs.append(("PeerTube", self.peertube(query, kind, audio)))
         queries = [query]
         if "pt-BR" in (audio, subs):  # nomes brasileiros trazem o idioma por extenso
             queries.append(query + (" dublado" if audio == "pt-BR" else " legendado"))
@@ -271,16 +295,25 @@ class Sources:
     async def archive(self, query, kind, audio="", title="", year=""):
         words = re.sub(r"[^\w\s]", " ", title or query)
         media = {"audio": "audio", "all": "movies OR audio"}.get(kind, "movies")
-        q = f'title:({" AND ".join(words.split())}) AND mediatype:({media}) AND format:"Archive BitTorrent"'
         if not words.strip():
             return []
+        q = f'title:({" AND ".join(words.split())}) AND mediatype:({media})'
         if year.isdigit():
             q += f" AND year:{year}"
         if audio in lang.ISO:
             codes = lang.ISO[audio].split() + (lang.ISO["pt"].split() if audio == "pt-BR" else [])
             q += " AND language:(" + " OR ".join(f'"{c}"' for c in codes) + ")"
-        params = [("q", q), ("rows", "50"), ("output", "json"), ("sort[]", "downloads desc")]
-        params += [("fl[]", f) for f in ("identifier", "title", "language", "item_size", "year", "mediatype")]
+        return await self.archive_query(q, 50, title)
+
+    async def collection(self, name):
+        _, _, q = COLLECTIONS[name]
+        return await self.archive_query(q, 120)
+
+    async def archive_query(self, q, rows, title=""):
+        params = [("q", q + ' AND format:"Archive BitTorrent"'), ("rows", str(rows)), ("output", "json"),
+                  ("sort[]", "downloads desc")]
+        params += [("fl[]", f) for f in ("identifier", "title", "language", "item_size", "year", "mediatype",
+                                         "avg_rating", "num_reviews", "downloads")]
         data = await self.get_json("https://archive.org/advancedsearch.php", params=params)
         out = []
         for d in (data.get("response") or {}).get("docs") or []:
@@ -289,12 +322,80 @@ class Sources:
             if d.get("year") and str(d["year"]) not in name:
                 name += f" ({d['year']})"
             audio_langs, subs = lang.from_field(d.get("language"))
+            try:
+                rating = float(d.get("avg_rating") or 0)
+            except (TypeError, ValueError):
+                rating = 0
             out.append(self.release(
                 name, "Internet Archive",
                 {"url": f"https://archive.org/download/{quote(ident)}/{quote(ident)}_archive.torrent"},
                 size=to_int(d.get("item_size")), audio=audio_langs, subs=subs, title=title,
+                rating=rating, votes=to_int(d.get("num_reviews")) if rating else 0, popularity=to_int(d.get("downloads")),
                 webseed=True, kind="audio" if d.get("mediatype") == "audio" else "movie"))
         return out
+
+    async def archive_hashes(self, ident):
+        data = await self.get_json(f"https://archive.org/metadata/{quote(ident)}/files")
+        return {f["name"]: f.get("md5") for f in data.get("result") or [] if f.get("name")}
+
+    # ---------- PeerTube ----------
+    async def peertube(self, query, kind, audio=""):
+        """Vídeos de todas as instâncias indexadas pelo SepiaSearch, com idioma declarado pelo autor."""
+        params = [("search", query), ("count", "30"), ("sort", "-match"), ("nsfw", "false"), ("isLive", "false")]
+        if audio:
+            params.append(("languageOneOf[]", audio.split("-")[0]))
+        if kind == "audio":
+            params.append(("categoryOneOf[]", "1"))  # Música
+        data = await self.get_json("https://sepiasearch.org/api/v1/search/videos", params=params)
+        words = fold(query).split()
+        found = []
+        for v in data.get("data") or []:
+            text = fold(" ".join([v.get("name") or "", v.get("description") or "", *(v.get("tags") or [])]))
+            # O índice devolve aproximações demais e uma enxurrada de vídeo gerado por IA.
+            if all(w in text for w in words) and (v.get("aiUsage") or {}).get("id") != AI_GENERATED \
+                    and public_https(v.get("url")):
+                found.append(v)
+
+        async def detail(v):
+            base = "https://" + urlsplit(v["url"]).netloc
+            try:
+                url = f"{base}/api/v1/videos/{quote(str(v['uuid']))}"
+                return self.peertube_release(v, await self.get_json(url, timeout=ClientTimeout(total=8)), url)
+            except (SourceError, ClientError, TimeoutError, AttributeError, KeyError, TypeError):
+                return None  # instância fora do ar ou de versão incompatível não afeta as demais
+        return [r for r in await asyncio.gather(*(detail(v) for v in found[:20])) if r]
+
+    def peertube_release(self, v, d, url):
+        playlists = d.get("streamingPlaylists") or []
+        files = (d.get("files") or []) + [f for p in playlists for f in p.get("files") or []]
+        # Em HLS o áudio pode vir em arquivo separado: esses torrents seriam mudos.
+        whole = [f for f in files if f.get("torrentUrl") and f.get("hasAudio") is not False and f.get("hasVideo") is not False]
+        height = lambda f: to_int((f.get("resolution") or {}).get("id"))  # noqa: E731
+        best = max(whole, key=lambda f: (height(f) <= 1080, height(f)), default=None)
+        if best:
+            link = {"url": best["torrentUrl"]}
+        elif playlists and str(playlists[0].get("playlistUrl") or "").startswith("https://"):
+            link = {"stream": playlists[0]["playlistUrl"]}
+        else:
+            return None
+        captions = {lang.normalize(c.get("id") if isinstance(c, dict) else c) for c in v.get("captionLanguages") or []} - {None}
+        if captions:
+            link["captions"] = url + "/captions"
+        spoken = lang.normalize((v.get("language") or {}).get("id"))
+        likes, dislikes = to_int(v.get("likes")), to_int(v.get("dislikes"))
+        votes = likes + dislikes
+        item = self.release(
+            v["name"], "PeerTube: " + urlsplit(v["url"]).netloc, link, size=to_int(best and best.get("size")),
+            audio={spoken} if spoken else (), subs=captions, direct=not best, rating=5 * likes / votes if votes else 0,
+            votes=votes, popularity=to_int(v.get("views")), webseed=False, hosted=bool(best))
+        return {**item, "quality": f"{height(best)}p" if best and height(best) else ""}
+
+    async def captions(self, url):
+        data = await self.get_json(url)
+        host = "https://" + urlsplit(url).netloc
+        return [{"link": {"url": c.get("fileUrl") or urljoin(host, c["captionPath"])},
+                 "lang": lang.normalize((c.get("language") or {}).get("id")) or "", "name": "", "source": "PeerTube"}
+                for c in data.get("data") or [] if c.get("fileUrl") or c.get("captionPath")]
 
     async def torrent(self, url):
         """Baixa um .torrent; indexadores podem redirecionar para um magnet."""

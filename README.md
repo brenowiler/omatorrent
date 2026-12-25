@@ -14,7 +14,7 @@ sudo pacman -S --needed libtorrent-rasterbar python-aiohttp ffmpeg
 ./install.sh
 ```
 
-Em outras distros com systemd basta o `./install.sh`. O serviço roda com o seu usuário; senha, pasta e porta ficam em `~/.config/omatorrent/env`. Para abrir como aplicativo no Omarchy, use Install > Web App com `http://localhost:8787`.
+Em outras distros com systemd basta o `./install.sh`. O serviço roda com o seu usuário; senha, pasta e porta ficam em `~/.config/omatorrent/env`. Depois abra `http://localhost:8787`.
 
 **Docker**
 
@@ -35,11 +35,30 @@ sudo ufw allow from 192.168.0.0/16 to any port 8787 proto tcp
 | Fonte | Como ligar |
 |---|---|
 | Internet Archive | Já vem ligado. Acervo livre e em domínio público. |
+| PeerTube | Já vem ligado. Vídeos independentes de centenas de servidores, inclusive brasileiros, com idioma e legendas informados pelo autor. |
 | Addons do Stremio | Área 3, cole a URL do `manifest.json`. Cinemeta (catálogo) e OpenSubtitles v3 (legendas) já vêm instalados. |
 | Trackers | Área 3, via Jackett ou Prowlarr, que mantêm os adaptadores de cada site. No Jackett um endereço cobre todos; no Prowlarr é um por indexador (`http://localhost:9696/1/api`). |
 | Magnet ou `.torrent` | Cole no campo de busca ou arraste o arquivo para a janela. |
 
+A tela inicial traz **acervos brasileiros**: 35 filmes de 1913 a 1950 em domínio público, audiolivros do LibriVox, o Acervo da Música Brasileira e selos com licença Creative Commons.
+
+O filtro **ordem** classifica por avaliação (notas do Internet Archive e curtidas do PeerTube, ponderadas pela quantidade) ou por popularidade. Fontes sem avaliação ficam no fim.
+
+Tela Brasil, Spcine Play, Sesc Digital e Itaú Cultural Play são boas opções gratuitas de cinema nacional, mas só funcionam no site ou app delas.
+
 Addons que devolvem link direto (HTTP) em vez de torrent só tocam no Kodi; não são baixados.
+
+## Aplicativo
+
+O omatorrent é um webapp instalável. No Chrome, Chromium, Edge ou Brave, use o botão **instalar** da área 4. Ele abre em janela própria, pode receber links `magnet:` e arquivos `.torrent`, e segue o tema escolhido.
+
+Navegadores só instalam por HTTPS ou em `localhost`. Para instalar no celular, publique o endereço dentro da sua rede [Tailscale](https://tailscale.com/kb/1312/serve) e abra o `https://….ts.net` que ele mostrar:
+
+```bash
+tailscale serve --bg 8787
+```
+
+No iPhone, use Compartilhar > Adicionar à Tela de Início. O aplicativo é a interface: o computador com o omatorrent precisa estar ligado.
 
 ## Idiomas
 
@@ -62,6 +81,11 @@ Dá para assistir enquanto baixa: as peças do trecho em reprodução têm prior
 ## Teclado
 
 `1`–`4` áreas, `/` buscar, `j` `k` mover, `h` `l` trocar de janela, `Enter` abrir, `p` tocar no Kodi, `espaço` pausar, `x` remover, `Ctrl+K` menu.
+
+## Limites conhecidos
+
+- Baixar do Internet Archive e do PeerTube depende da velocidade do servidor de cada item, e alguns são lentos.
+- O Archive às vezes altera arquivos auxiliares depois de criar o torrent. Nesse caso o omatorrent completa o vídeo por HTTP e confere o arquivo inteiro com o MD5 publicado.
 
 ## Segurança
 
