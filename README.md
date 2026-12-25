@@ -43,7 +43,12 @@ Addons que devolvem link direto (HTTP) em vez de torrent só tocam no Kodi; não
 
 ## Idiomas
 
-Antes do download, o idioma é deduzido do nome do release ("Dublado", "Dual Áudio POR ENG", bandeiras). É um palpite: por isso existe a opção "incluir sem idioma informado". Depois do download, o `ffprobe` mostra as faixas reais.
+Antes do download, o idioma é deduzido do nome e da descrição do release: "Dublado", "iTA-ENG", "Eng Subs", linhas "🔊 / 💬" e bandeiras. São 36 idiomas. É um palpite, por isso:
+
+- **provável** marca o português deduzido do contexto, como "Dual Áudio" sem dizer quais línguas;
+- **?** ou **multi** indica que o nome não informa; a opção "incluir sem idioma informado" mostra ou esconde esses.
+
+Logo no começo do download, o `ffprobe` lê as faixas reais do arquivo e a área 2 mostra os idiomas verdadeiros. Se nenhum for o do filtro de áudio, aparece um aviso, a tempo de cancelar. Arquivos sem idioma marcado nas faixas continuam sem resposta.
 
 Legendas nos idiomas marcados na área 4 são baixadas junto com o vídeo quando você escolhe o filme ou episódio pela lista de títulos, e salvas ao lado dele com o nome que o Kodi reconhece.
 

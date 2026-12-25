@@ -60,7 +60,7 @@ function releaseRow(r) {
     el('span', {class: 'm'},
       el('span', {}, r.source), r.quality && el('span', {}, r.quality), r.size ? el('span', {}, size(r.size)) : null,
       r.seeds != null && el('span', {class: r.seeds ? 'ok' : 'bad'}, `${r.seeds} seeds`), r.webseed && el('span', {class: 'ok'}, 'servidor direto'),
-      el('span', {class: r.audio.length ? 'tag' : ''}, 'áudio ' + (r.audio.map(langName).join(', ') || (r.multi ? 'multi' : '?'))),
+      el('span', {class: r.audio.length ? 'tag' : ''}, 'áudio ' + (r.audio.map(langName).join(', ') || (r.multi ? 'multi' : '?')) + (r.guess ? ' (provável)' : '')),
       r.subs.length ? el('span', {class: 'tag sub'}, 'leg. ' + r.subs.map(langName).join(', ')) : null,
       r.direct && el('span', {class: 'warn'}, 'link direto: toca no Kodi')));
 }
@@ -183,7 +183,7 @@ function torrentRow(t, mini) {
     el('div', {class: 'meter' + (t.progress >= 1 ? ' done' : '')}, el('i', {style: `width:${(t.progress * 100).toFixed(1)}%`})),
     el('span', {class: 'm'}, el('span', {class: COLORS[t.state] || ''}, t.state), el('span', {}, `${Math.floor(t.progress * 100)}%`),
       t.size ? el('span', {}, size(t.size)) : null, t.down ? el('span', {}, `↓ ${size(t.down)}/s`) : null, t.up ? el('span', {}, `↑ ${size(t.up)}/s`) : null,
-      !mini && el('span', {}, `${t.peers} peers`), !mini && t.subs.length ? el('span', {class: 'tag sub'}, 'leg. ' + t.subs.map(s => langName(s.lang)).join(', ')) : null));
+      !mini && el('span', {}, `${t.peers} peers`), !mini && t.tracks.some(x => x.type === 'audio' && x.lang) ? el('span', {class: 'tag'}, 'áudio ' + [...new Set(t.tracks.filter(x => x.type === 'audio' && x.lang).map(x => langName(x.lang)))].join(', ')) : null, !mini && t.subs.length ? el('span', {class: 'tag sub'}, 'leg. ' + t.subs.map(s => langName(s.lang)).join(', ')) : null));
 }
 function keepFocus(sel, draw) {
   const had = document.activeElement?.closest(sel) && document.activeElement;
@@ -201,6 +201,11 @@ function renderDownloads() {
   const t = list.find(x => x.key === S.sel);
   keepFocus('#files', () => put('#files', t ? torrentDetail(t) : el('p', {class: 'dim'}, 'Selecione um download.')));
 }
+// Compara as faixas reais com o áudio que a pessoa filtra na busca.
+function missing(t) {
+  const want = S.cfg.audio, audio = t.tracks.filter(x => x.type === 'audio');
+  return want && audio.length && audio.every(x => x.lang) && !same(audio.map(x => x.lang), want) ? el('p', {class: 'warn'}, `! Este arquivo não tem áudio em ${langName(want)}.`) : null;
+}
 function torrentDetail(t) {
   const act = (name, body = {}) => run(async () => { await api(`torrents/${t.key}/${name}`, body); await refresh(); });
   const tracks = kind => [...new Set(t.tracks.filter(x => x.type === kind).map(x => x.lang ? langName(x.lang) : 'sem idioma'))].join(', ');
@@ -209,6 +214,7 @@ function torrentDetail(t) {
       el('button', {class: 'main', onclick: run(() => play({key: t.key}))}, 'reproduzir no Kodi'),
       t.state === 'pausado' || t.state === 'erro' ? el('button', {onclick: act('resume')}, 'retomar') : el('button', {onclick: act('pause')}, 'pausar'),
       el('button', {class: 'bad', onclick: () => removeMenu(t)}, 'remover')),
+    !t.tracks.length && t.probing ? el('p', {class: 'dim'}, 'lendo os idiomas do arquivo…') : null, missing(t),
     t.tracks.length ? [el('h3', {}, 'faixas no arquivo'), el('p', {}, `áudio: ${tracks('audio') || 'nenhum'}`, el('br'), `legendas embutidas: ${tracks('subtitle') || 'nenhuma'}`)] : null,
     t.subs.length ? [el('h3', {}, 'legendas baixadas'), t.subs.map(s => el('p', {}, s.name))] : null,
     el('h3', {}, 'arquivos'), !t.files.length && el('p', {class: 'dim'}, 'buscando metadados nos peers…'),

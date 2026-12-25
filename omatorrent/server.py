@@ -3,6 +3,7 @@ import asyncio
 import base64
 import hmac
 import mimetypes
+import secrets
 import shutil
 from pathlib import Path
 from urllib.parse import quote, urlsplit
@@ -25,13 +26,16 @@ class App:
     def __init__(self, cfg):
         self.cfg = cfg
         self.engine = Engine(cfg, self.auto_subtitles)
+        self.token = secrets.token_hex(16)  # só leitura de /media, para o ffprobe local
 
     # ---------- infraestrutura ----------
     @web.middleware
     async def guard(self, request, handler):
         if not kodi.trusted_host(request.host, self.cfg):
             return web.json_response({"error": "host não permitido; defina public_url"}, status=403)
-        if self.cfg.password:
+        local = request.method == "GET" and request.path.startswith("/media/") \
+            and hmac.compare_digest(request.headers.get("X-Omat-Token", "").encode(), self.token.encode())
+        if self.cfg.password and not local:
             given = request.headers.get("Authorization", "").removeprefix("Basic ")
             want = base64.b64encode(f"{self.cfg.user}:{self.cfg.password}".encode()).decode()
             if not hmac.compare_digest(given.encode(), want.encode()):
@@ -53,10 +57,17 @@ class App:
                                           headers={"User-Agent": "omatorrent"})
         self.sources = Sources(self.cfg, self.http)
         self.engine.fetch = self.fetch_range
+        self.engine.stream_source = self.stream_source
         await self.engine.start()
         yield
         await self.engine.stop()
         await self.http.close()
+
+    def stream_source(self, path):
+        host = "127.0.0.1" if self.cfg.host in ("0.0.0.0", "::") else self.cfg.host
+        host = f"[{host}]" if ":" in host else host
+        return ["-headers", f"X-Omat-Token: {self.token}\r\n",
+                f"http://{host}:{self.cfg.port}/media/{quote(str(path.relative_to(self.cfg.downloads)))}"]
 
     async def fetch_range(self, url, start, size):
         async with self.http.get(url, headers={"Range": f"bytes={start}-{start + size - 1}"}) as r:
@@ -152,6 +163,7 @@ class App:
         else:
             source = str(body["magnet"]).strip()
             if not source.startswith("magnet:"):
+                meta["webseed"] = urlsplit(source).hostname == "archive.org"
                 source = await self.sources.torrent(source)
         t = self.engine.add(source, meta)
         return web.json_response({"key": t.key})

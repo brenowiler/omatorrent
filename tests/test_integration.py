@@ -2,6 +2,8 @@
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -172,6 +174,37 @@ class Flow(unittest.IsolatedAsyncioTestCase):
         start = t.info.piece_length() * edge
         got = b"".join([x async for x in self.app.engine.read(t, index, start, 100_000)])
         self.assertEqual(got, data["a b.mp4"][start:])
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "precisa do ffmpeg")
+    async def test_tracks_are_read_before_the_download_ends(self):
+        folder = Path(self.tmp.name)
+        subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "sine=d=60", "-f", "lavfi", "-i", "sine=d=60",
+                        "-map", "0", "-map", "1", "-c:a", "pcm_s16le", "-metadata:s:a:0", "language=por",
+                        "-metadata:s:a:0", "title=Português (Brasil)", "-metadata:s:a:1", "language=eng",
+                        str(folder / "v.mkv")], check=True)
+        content = (folder / "v.mkv").read_bytes()
+        fs = lt.file_storage()
+        fs.add_file("v.mkv", len(content))
+        c = lt.create_torrent(fs, 65536, flags=lt.create_torrent.v1_only)
+        lt.set_piece_hashes(c, str(folder))
+        self.app.cfg.port = self.client.port
+        self.app.cfg.password = "secreta"  # o ffprobe local lê /media sem conhecer a senha
+        t = self.app.engine.add(lt.bencode(c.generate()), {})
+        self.assertEqual(t.meta["name"], "v.mkv")
+        pieces = t.info.num_pieces()
+        while "checking" in str(t.handle.status().state):
+            await asyncio.sleep(0.1)
+        for p in [*range(min(20, pieces - 2)), pieces - 1]:  # só o começo e o índice, no fim
+            t.handle.add_piece(p, content[p * 65536:(p + 1) * 65536], 0)
+        for _ in range(100):
+            if t.meta["tracks"]:
+                break
+            await asyncio.sleep(0.1)
+        self.assertEqual([x["lang"] for x in t.meta["tracks"]], ["pt-BR", "en"])
+        self.assertFalse(t.handle.status().is_finished)
+        token = {"X-Omat-Token": self.app.token}
+        self.assertEqual((await self.client.get("/media/", headers=token)).status, 200)
+        self.assertEqual((await self.client.get("/api/state", headers=token)).status, 401)
 
     async def test_guards(self):
         r = await self.client.post("/api/kodi/scan", data="x=1")

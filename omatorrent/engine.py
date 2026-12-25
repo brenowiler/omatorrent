@@ -79,6 +79,7 @@ class Engine:
     def __init__(self, cfg, on_ready=None):
         self.cfg = cfg
         self.fetch = None  # corrotina (url, início, tamanho) -> bytes
+        self.stream_source = None  # caminho -> argumentos do ffprobe para ler um arquivo incompleto
         self.on_ready = on_ready  # corrotina chamada quando os arquivos ficam conhecidos
         self.torrents = {}
         self.readers = {}  # (key, peça) -> [Future]
@@ -114,6 +115,8 @@ class Engine:
         t = Torrent(f.stem, self.session.add_torrent(p), meta)
         self.torrents[f.stem] = t
         self.spawn(self.patch(t))
+        if not meta["tracks"]:
+            self.spawn(self.probe(t))
 
     def spawn(self, coro):
         task = asyncio.ensure_future(coro)
@@ -184,7 +187,8 @@ class Engine:
                 if t.handle.status().is_finished and not t.flushed:
                     t.flushed = True
                     self.save_resume(t)
-                    self.spawn(self.probe(t))
+                    if not t.meta["tracks"]:
+                        self.spawn(self.probe(t))
             elif isinstance(a, lt.save_resume_data_alert):
                 write_private(self.cfg.state / f"{t.key}.fastresume", lt.write_resume_data_buf(a.params))
                 self.saving.discard(t.key)
@@ -210,6 +214,7 @@ class Engine:
             t.handle.prioritize_files([4 if i in want else 0 for i in range(len(files))])
         self.save_resume(t)
         self.spawn(self.patch(t))
+        self.spawn(self.probe(t))
         if self.on_ready:
             self.spawn(self.on_ready(t))
 
@@ -244,7 +249,7 @@ class Engine:
             folder /= f"{title} ({year})" if year else title
         folder.mkdir(parents=True, exist_ok=True)
         meta = {**meta, "path": str(folder), "added": time.time(), "subs": meta.get("subs", []), "tracks": []}
-        meta["name"] = meta.get("name") or p.name or key
+        meta["name"] = meta.get("name") or p.name or (p.ti.name() if p.ti else "") or key
         if not isinstance(source, bytes):
             meta["magnet"] = source
         p.save_path = str(folder)
@@ -286,6 +291,10 @@ class Engine:
         t.handle.flush_cache()
         self.save_resume(t)
         self.spawn(self.patch(t))
+        main = self.main_file(t)
+        if main and main[0] != t.meta.get("probed"):  # outro vídeo principal, outras faixas
+            t.meta["tracks"] = []
+            self.spawn(self.probe(t))
 
     def remove(self, key, files=False):
         t = self.find(key)
@@ -366,7 +375,7 @@ class Engine:
             "down": s.download_payload_rate, "up": s.upload_payload_rate,
             "peers": s.num_peers, "seeds": s.num_seeds,
             "ratio": s.all_time_upload / wanted if wanted else 0,
-            "added": t.meta["added"], "tracks": t.meta["tracks"],
+            "added": t.meta["added"], "tracks": t.meta["tracks"], "probing": t.probing,
             "subs": [{"lang": x["lang"], "name": Path(x["path"]).name} for x in t.meta["subs"]],
             "files": [{"index": i, "path": str(p.relative_to(t.root)), "size": size, "wanted": bool(prio),
                        "done": progress[i] if i < len(progress) else 0,
@@ -418,30 +427,57 @@ class Engine:
 
     # ---------- faixas e legendas ----------
     async def probe(self, t):
-        """Lê os idiomas verdadeiros com ffprobe."""
+        """Lê os idiomas verdadeiros com ffprobe, já no começo do download.
+
+        Enquanto o arquivo está incompleto o ffprobe lê pela própria pasta de mídia, que
+        prioriza as poucas peças necessárias (cabeçalho e, em alguns formatos, o fim).
+        """
         exe = shutil.which("ffprobe")
-        main = self.main_file(t)
-        if not exe or not main or t.probing:
+        if not exe or t.probing:
             return
         t.probing = True
         try:
-            proc = await asyncio.create_subprocess_exec(
-                exe, "-v", "error", "-show_entries", "stream=codec_type,codec_name:stream_tags=language",
-                "-of", "json", "file:" + str(main[1]),
-                stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
-            try:
-                out, _ = await asyncio.wait_for(proc.communicate(), 60)
-            except asyncio.TimeoutError:
-                proc.kill()
-                return
-            t.meta["tracks"] = [
-                {"type": s["codec_type"], "codec": s.get("codec_name", ""),
-                 "lang": lang.normalize((s.get("tags") or {}).get("language")) or ""}
-                for s in json.loads(out or "{}").get("streams", []) if s.get("codec_type") in ("audio", "subtitle")]
-            if t.key in self.torrents:
-                self.save_meta(t)
+            for wait in (5, 10, 20, 40, 60, 120, 300, 600):
+                while t.meta.get("paused"):
+                    await asyncio.sleep(5)
+                main = self.torrents.get(t.key) is t and self.main_file(t)
+                if not main:
+                    return
+                index, path = main
+                if t.flushed:
+                    source = ["file:" + str(path)]
+                elif self.stream_source:
+                    source = self.stream_source(path)
+                else:
+                    return
+                found = await self.run_ffprobe(exe, source)
+                now = self.torrents.get(t.key) is t and self.main_file(t)
+                if found and now and now[0] == index:
+                    t.meta["tracks"], t.meta["probed"] = found, index
+                    self.save_meta(t)
+                    return
+                if t.flushed and source[0].startswith("file:"):
+                    return  # arquivo completo e ilegível: insistir não muda nada
+                await asyncio.sleep(wait)
         finally:
             t.probing = False
+
+    @staticmethod
+    async def run_ffprobe(exe, source):
+        proc = await asyncio.create_subprocess_exec(
+            exe, "-v", "error", "-show_entries", "stream=codec_type,codec_name:stream_tags=language,title",
+            "-of", "json", *source, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), 120)
+            streams = json.loads(out or b"{}").get("streams", [])
+        except (TimeoutError, ValueError):
+            return []
+        finally:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+        return [{"type": s["codec_type"], "codec": s.get("codec_name", ""), "lang": lang.track(s.get("tags") or {})}
+                for s in streams if s.get("codec_type") in ("audio", "subtitle")]
 
     def save_subtitle(self, t, code, data):
         """Grava `<vídeo>.<idioma>.srt` ao lado do vídeo, como o Kodi espera."""

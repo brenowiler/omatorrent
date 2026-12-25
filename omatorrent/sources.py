@@ -63,12 +63,15 @@ class Sources:
             self.items.popitem(last=False)
         return {**{k: v for k, v in item.items() if k != "link"}, "id": key}
 
-    def release(self, name, source, link, size=0, seeds=None, audio=(), subs=(), **extra):
-        found = lang.detect(name)
+    def release(self, name, source, link, size=0, seeds=None, audio=(), subs=(), text="", title="", **extra):
+        """`text`: descrição completa, quando houver. Idioma declarado pela fonte vence o deduzido."""
+        found = lang.detect(text or name, title)
+        if audio and found["guess"]:
+            found.update(audio=[], guess=False)
         order = list(lang.NAMES)
         return self.remember({
             "name": name, "source": source, "link": link, "size": size, "seeds": seeds,
-            "quality": quality(name), "multi": found["multi"],
+            "quality": quality(name), "multi": found["multi"], "guess": found["guess"],
             "audio": sorted({*found["audio"], *audio}, key=order.index),
             "subs": sorted({*found["subs"], *subs}, key=order.index), **extra})
 
@@ -188,7 +191,7 @@ class Sources:
                             "name": v.get("name") or v.get("title") or ""}
                            for v in m.get("videos") or [] if v.get("id")]}
 
-    def parse_streams(self, data, manifest):
+    def parse_streams(self, data, manifest, title=""):
         out = []
         for s in data.get("streams") or []:
             text = "\n".join(str(s[k]) for k in ("title", "description", "name") if s.get(k))
@@ -202,11 +205,11 @@ class Sources:
             else:
                 continue  # youtube, externalUrl etc.
             seeds = re.search(r"(?:👤|seed(?:er)?s?:?)\s*(\d+)", text, re.I)
-            found = lang.detect(text)
             out.append(self.release(name, manifest.get("name", ""), link,
                                     size=to_int(hints.get("videoSize")) or size_from(text),
                                     seeds=int(seeds[1]) if seeds else None,
-                                    audio=found["audio"], subs=found["subs"], direct="stream" in link))
+                                    text=text if not hints.get("filename") or name in text else f"{name}\n{text}",
+                                    title=title, direct="stream" in link))
         return out
 
     async def subtitles(self, kind, id_):
@@ -223,7 +226,7 @@ class Sources:
         tag = episode_tag(season, episode)
         terms = f"{name} {tag or year}".strip()
         (a, e1), (b, e2) = await asyncio.gather(
-            self.ask("stream", kind, id_, self.parse_streams),
+            self.ask("stream", kind, id_, lambda d, m: self.parse_streams(d, m, name)),
             self.releases(terms, kind, title=name, year=year if kind == "movie" else ""))
         return a + b, e1 + e2
 
@@ -236,13 +239,13 @@ class Sources:
         if "pt-BR" in (audio, subs):  # nomes brasileiros trazem o idioma por extenso
             queries.append(query + (" dublado" if audio == "pt-BR" else " legendado"))
         for t in self.cfg["torznab"]:
-            jobs += [(t["name"], self.torznab(t, q, kind)) for q in queries]
+            jobs += [(t["name"], self.torznab(t, q, kind, title)) for q in queries]
         items, errors = await self.gather(jobs)
         unique = {x["id"]: x for x in items}
         ranked = sorted(unique.values(), key=lambda x: x["seeds"] or 0, reverse=True)
         return ranked, list(dict.fromkeys(errors))
 
-    async def torznab(self, t, query, kind):
+    async def torznab(self, t, query, kind, title=""):
         body = await self.get(t["url"], params={"t": "search", "q": query, "cat": KINDS[kind], "apikey": t["key"]})
         try:
             root = ET.fromstring(body)
@@ -257,11 +260,12 @@ class Sources:
             url = attrs.get("magneturl") or (enclosure.get("url") if enclosure is not None else "") or item.findtext("link")
             if not url:
                 continue
-            extra = lang.from_field(attrs.get("language"))
+            audio, subs = lang.from_field(attrs.get("language"))
+            named = lang.from_field(attrs.get("subs"))
             out.append(self.release(
                 item.findtext("title") or "?", item.findtext("jackettindexer") or item.findtext("prowlarrindexer") or t["name"],
                 {"url": url}, size=to_int(item.findtext("size") or attrs.get("size")),
-                seeds=to_int(attrs.get("seeders")), audio=extra, subs=lang.from_field(attrs.get("subs"))))
+                seeds=to_int(attrs.get("seeders")), audio=audio, subs=subs | named[0] | named[1], title=title))
         return out
 
     async def archive(self, query, kind, audio="", title="", year=""):
@@ -284,10 +288,11 @@ class Sources:
             name = name[0] if isinstance(name, list) else str(name)
             if d.get("year") and str(d["year"]) not in name:
                 name += f" ({d['year']})"
+            audio_langs, subs = lang.from_field(d.get("language"))
             out.append(self.release(
                 name, "Internet Archive",
                 {"url": f"https://archive.org/download/{quote(ident)}/{quote(ident)}_archive.torrent"},
-                size=to_int(d.get("item_size")), audio=lang.from_field(d.get("language")),
+                size=to_int(d.get("item_size")), audio=audio_langs, subs=subs, title=title,
                 webseed=True, kind="audio" if d.get("mediatype") == "audio" else "movie"))
         return out
 
