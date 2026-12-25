@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="pt-BR" data-theme="tokyo-night">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>omatorrent</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' fill='%231a1b26'/><path d='M8 2v8M4 7l4 4 4-4M3 14h10' stroke='%237aa2f7' stroke-width='2' fill='none'/></svg>">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header id="bar">
+  <nav id="spaces" aria-label="Áreas">
+    <button data-space="1" title="Buscar">1 <span>buscar</span></button>
+    <button data-space="2" title="Downloads">2 <span>downloads</span></button>
+    <button data-space="3" title="Fontes">3 <span>fontes</span></button>
+    <button data-space="4" title="Kodi e ajustes">4 <span>kodi</span></button>
+  </nav>
+  <time id="clock"></time>
+  <div id="stats"><span id="speed"></span><button id="menu-btn" title="Menu (Ctrl+K)">menu</button></div>
+</header>
+
+<main>
+  <section class="space" id="s1">
+    <article class="win" id="w-search" data-title="buscar">
+      <form id="search">
+        <label class="prompt"><b aria-hidden="true">❯</b><input id="q" type="search" autocomplete="off" placeholder="filme, série, música ou magnet:" aria-label="Buscar"></label>
+        <div class="filters">
+          <label>tipo <select id="f-type"><option value="all">tudo</option><option value="movie">filmes</option><option value="series">séries</option><option value="audio">áudio</option></select></label>
+          <label>áudio <select id="f-audio"></select></label>
+          <label>legenda <select id="f-subs"></select></label>
+          <label class="check"><input id="f-unknown" type="checkbox" checked> incluir sem idioma informado</label>
+        </div>
+      </form>
+      <div class="scroll" id="results"></div>
+    </article>
+    <article class="win" id="w-detail" data-title="detalhes"><div class="scroll" id="detail"></div></article>
+    <article class="win" id="w-mini" data-title="baixando"><div class="scroll" id="mini"></div></article>
+  </section>
+  <section class="space" id="s2">
+    <article class="win" data-title="downloads"><div class="scroll" id="list"></div></article>
+    <article class="win" data-title="arquivos"><div class="scroll" id="files"></div></article>
+  </section>
+  <section class="space" id="s3">
+    <article class="win" data-title="addons do stremio"><div class="scroll" id="addons"></div></article>
+    <article class="win" data-title="indexadores e trackers"><div class="scroll" id="indexers"></div></article>
+  </section>
+  <section class="space" id="s4">
+    <article class="win" data-title="kodi"><div class="scroll" id="kodi"></div></article>
+    <article class="win" data-title="ajustes"><div class="scroll" id="settings"></div></article>
+  </section>
+</main>
+
+<footer id="hints"></footer>
+<div id="toast" role="status" aria-live="polite"></div>
+<dialog id="menu" aria-label="Menu"><input id="menu-q" placeholder="ir para…" autocomplete="off" aria-label="Filtrar menu"><div id="menu-list"></div></dialog>
+<script src="/static/app.js"></script>
+</body>
+</html>

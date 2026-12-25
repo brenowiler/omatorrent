@@ -1,0 +1,18 @@
+# Antes do primeiro uso: mkdir -p config data jackett
+services:
+  omatorrent:
+    build: .
+    network_mode: host # o Kodi precisa enxergar o IP real desta máquina
+    restart: unless-stopped
+    environment:
+      OMAT_PASSWORD: ${OMAT_PASSWORD:-}
+    volumes:
+      - ./config:/config
+      - ./data:/data
+  # Opcional: docker compose --profile jackett up -d
+  jackett:
+    image: lscr.io/linuxserver/jackett:latest
+    profiles: [jackett]
+    restart: unless-stopped
+    ports: ["127.0.0.1:9117:9117"]
+    volumes: ["./jackett:/config"]

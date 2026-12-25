@@ -1,0 +1,309 @@
+"""Fontes de busca: addons do Stremio, Torznab (Jackett/Prowlarr) e Internet Archive."""
+import asyncio
+import hashlib
+import json
+import re
+import time
+import xml.etree.ElementTree as ET
+from collections import OrderedDict
+from urllib.parse import quote, urljoin, urlsplit
+
+from . import lang
+
+KINDS = {"movie": "2000", "series": "5000", "audio": "3000", "all": "2000,5000,3000"}
+MAX_BODY = 16 << 20
+
+
+class SourceError(Exception):
+    pass
+
+
+async def read_limited(resp):
+    body = bytearray()
+    async for chunk in resp.content.iter_chunked(1 << 16):
+        body += chunk
+        if len(body) > MAX_BODY:
+            raise SourceError("resposta grande demais")
+    return bytes(body)
+
+
+def quality(name):
+    m = re.search(r"(?<!\d)(2160|1440|1080|720|576|480)[pi]", name, re.I)
+    return m.group(1) + "p" if m else "4K" if re.search(r"\b(4k|uhd)\b", name, re.I) else ""
+
+
+def size_from(text):
+    m = re.search(r"(\d+(?:[.,]\d+)?)\s*([KMGT])i?B\b", text, re.I)
+    return int(float(m[1].replace(",", ".")) * 1024 ** (" KMGT".index(m[2].upper()))) if m else 0
+
+
+def episode_tag(season, episode):
+    return f"S{int(season):02d}E{int(episode):02d}" if episode else ""
+
+
+def to_int(value):
+    try:
+        return int(float(value))
+    except (TypeError, ValueError):
+        return 0
+
+
+class Sources:
+    def __init__(self, cfg, http):
+        self.cfg, self.http = cfg, http
+        self.manifests = {}  # url -> (expira, manifest)
+        # Links ficam no servidor (podem conter chave de API); o navegador só vê o id.
+        self.items = OrderedDict()
+
+    def remember(self, item):
+        key = hashlib.sha1(json.dumps(item["link"], sort_keys=True).encode()).hexdigest()[:16]
+        self.items[key] = item
+        self.items.move_to_end(key)
+        while len(self.items) > 5000:
+            self.items.popitem(last=False)
+        return {**{k: v for k, v in item.items() if k != "link"}, "id": key}
+
+    def release(self, name, source, link, size=0, seeds=None, audio=(), subs=(), **extra):
+        found = lang.detect(name)
+        order = list(lang.NAMES)
+        return self.remember({
+            "name": name, "source": source, "link": link, "size": size, "seeds": seeds,
+            "quality": quality(name), "multi": found["multi"],
+            "audio": sorted({*found["audio"], *audio}, key=order.index),
+            "subs": sorted({*found["subs"], *subs}, key=order.index), **extra})
+
+    async def get(self, url, **kw):
+        async with self.http.get(url, **kw) as r:
+            if r.status != 200:
+                raise SourceError(f"HTTP {r.status}")
+            return await read_limited(r)
+
+    async def get_json(self, url, **kw):
+        try:
+            data = json.loads(await self.get(url, **kw))
+        except ValueError:
+            raise SourceError("resposta não é JSON") from None
+        if not isinstance(data, dict):
+            raise SourceError("resposta inesperada")
+        return data
+
+    async def gather(self, jobs):
+        """[(nome, corrotina)] -> (itens, erros). Uma fonte fora do ar não derruba as outras."""
+        done = await asyncio.gather(*(j for _, j in jobs), return_exceptions=True)
+        items, errors = [], []
+        for (name, _), res in zip(jobs, done):
+            if isinstance(res, Exception):
+                # Só o tipo do erro: a mensagem do aiohttp pode trazer a URL com a chave.
+                errors.append(f"{name}: {res if isinstance(res, SourceError) else type(res).__name__}")
+            elif isinstance(res, BaseException):
+                raise res
+            else:
+                items += res
+        return items, errors
+
+    # ---------- Stremio ----------
+    @staticmethod
+    def manifest_url(url):
+        url = re.sub(r"^stremio://", "https://", url.strip())
+        parts = urlsplit(url)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise SourceError("URL de addon inválida")
+        return url if parts.path.endswith("/manifest.json") else url.rstrip("/") + "/manifest.json"
+
+    async def manifest(self, url):
+        hit = self.manifests.get(url)
+        if hit and hit[0] > time.monotonic():
+            return hit[1]
+        m = await self.get_json(url)
+        if not m.get("id") or not isinstance(m.get("resources"), list):
+            raise SourceError("manifest.json inválido")
+        self.manifests[url] = (time.monotonic() + 3600, m)
+        return m
+
+    async def addons(self):
+        async def one(url):
+            try:
+                m = await self.manifest(url)
+                return url, m, None
+            except Exception as e:
+                return url, None, str(e) if isinstance(e, SourceError) else type(e).__name__
+        return await asyncio.gather(*(one(u) for u in self.cfg["addons"]))
+
+    @staticmethod
+    def supports(m, resource, kind, id_):
+        for r in m["resources"]:
+            r = {"name": r} if isinstance(r, str) else r
+            if r.get("name") == resource:
+                types = r.get("types") or m.get("types") or []
+                prefixes = r.get("idPrefixes") or m.get("idPrefixes")
+                return kind in types and (not prefixes or any(id_.startswith(p) for p in prefixes))
+        return False
+
+    async def ask(self, resource, kind, id_, parse, extra=""):
+        found = await self.addons()
+        jobs, errors = [], []
+        for url, m, err in found:
+            if err:
+                errors.append(f"{urlsplit(url).hostname}: {err}")
+            elif self.supports(m, resource, kind, id_):
+                async def job(url=url, m=m):
+                    data = await self.get_json(urljoin(url, f"{resource}/{quote(kind)}/{quote(id_, safe=':')}{extra}.json"))
+                    return parse(data, m)
+                jobs.append((m.get("name", m["id"]), job()))
+        items, more = await self.gather(jobs)
+        return items, errors + more
+
+    async def titles(self, query, kind):
+        jobs = []
+        for url, m, err in await self.addons():
+            for c in (m or {}).get("catalogs") or []:
+                extra = {e.get("name") for e in c.get("extra") or []} | set(c.get("extraSupported") or [])
+                required = {e.get("name") for e in c.get("extra") or [] if e.get("isRequired")}
+                if c.get("type") not in ("movie", "series") or kind not in ("all", c["type"]):
+                    continue
+                if "search" in extra and required <= {"search"}:
+                    async def job(url=url, c=c):
+                        data = await self.get_json(urljoin(
+                            url, f"catalog/{quote(c['type'])}/{quote(str(c['id']))}/search={quote(query, safe='')}.json"))
+                        return [{"id": str(x["id"]), "type": c["type"], "name": str(x["name"]),
+                                 "year": str(x.get("releaseInfo") or x.get("year") or "")[:4],
+                                 "poster": x.get("poster") or ""}
+                                for x in data.get("metas") or [] if x.get("id") and x.get("name")]
+                    jobs.append((m.get("name", ""), job()))
+        items, errors = await self.gather(jobs)
+        unique = {(x["type"], x["id"]): x for x in reversed(items)}
+        return list(unique.values())[::-1], errors
+
+    async def meta(self, kind, id_):
+        metas, _ = await self.ask("meta", kind, id_, lambda d, m: [d["meta"]] if d.get("meta") else [])
+        if not metas:
+            return {}
+        m = metas[0]
+        return {"name": m.get("name", ""), "year": str(m.get("releaseInfo") or m.get("year") or "")[:4],
+                "description": m.get("description") or "", "poster": m.get("poster") or "",
+                "rating": m.get("imdbRating") or "", "runtime": m.get("runtime") or "",
+                "genres": m.get("genres") or m.get("genre") or [],
+                "videos": [{"id": str(v["id"]), "season": to_int(v.get("season")),
+                            "episode": to_int(v.get("episode") or v.get("number")),
+                            "name": v.get("name") or v.get("title") or ""}
+                           for v in m.get("videos") or [] if v.get("id")]}
+
+    def parse_streams(self, data, manifest):
+        out = []
+        for s in data.get("streams") or []:
+            text = "\n".join(str(s[k]) for k in ("title", "description", "name") if s.get(k))
+            hints = s.get("behaviorHints") or {}
+            name = hints.get("filename") or text.splitlines()[0] if text or hints.get("filename") else "stream"
+            if re.fullmatch(r"[0-9a-fA-F]{40}|[A-Za-z2-7]{32}", s.get("infoHash") or ""):
+                trackers = [x[8:] for x in s.get("sources") or [] if x.startswith("tracker:")]
+                link = {"hash": s["infoHash"], "trackers": trackers, "file": s.get("fileIdx")}
+            elif str(s.get("url") or "").startswith(("http://", "https://")):
+                link = {"stream": s["url"]}
+            else:
+                continue  # youtube, externalUrl etc.
+            seeds = re.search(r"(?:👤|seed(?:er)?s?:?)\s*(\d+)", text, re.I)
+            found = lang.detect(text)
+            out.append(self.release(name, manifest.get("name", ""), link,
+                                    size=to_int(hints.get("videoSize")) or size_from(text),
+                                    seeds=int(seeds[1]) if seeds else None,
+                                    audio=found["audio"], subs=found["subs"], direct="stream" in link))
+        return out
+
+    async def subtitles(self, kind, id_):
+        def parse(data, m):
+            return [{"link": {"url": s["url"]}, "lang": lang.normalize(s.get("lang")) or str(s.get("lang")),
+                     "name": s.get("movieReleaseName") or s.get("subtitleFileName") or str(s.get("id", "")),
+                     "source": m.get("name", "")}
+                    for s in data.get("subtitles") or []
+                    if str(s.get("url") or "").startswith(("http://", "https://"))]
+        items, errors = await self.ask("subtitles", kind, id_, parse)
+        return items, errors
+
+    async def streams(self, kind, id_, name, year, season, episode):
+        tag = episode_tag(season, episode)
+        terms = f"{name} {tag or year}".strip()
+        (a, e1), (b, e2) = await asyncio.gather(
+            self.ask("stream", kind, id_, self.parse_streams),
+            self.releases(terms, kind, title=name, year=year if kind == "movie" else ""))
+        return a + b, e1 + e2
+
+    # ---------- Torrents por texto ----------
+    async def releases(self, query, kind, audio="", subs="", title="", year=""):
+        jobs = []
+        if self.cfg["archive"]:
+            jobs.append(("Internet Archive", self.archive(query, kind, audio, title, year)))
+        queries = [query]
+        if "pt-BR" in (audio, subs):  # nomes brasileiros trazem o idioma por extenso
+            queries.append(query + (" dublado" if audio == "pt-BR" else " legendado"))
+        for t in self.cfg["torznab"]:
+            jobs += [(t["name"], self.torznab(t, q, kind)) for q in queries]
+        items, errors = await self.gather(jobs)
+        unique = {x["id"]: x for x in items}
+        ranked = sorted(unique.values(), key=lambda x: x["seeds"] or 0, reverse=True)
+        return ranked, list(dict.fromkeys(errors))
+
+    async def torznab(self, t, query, kind):
+        body = await self.get(t["url"], params={"t": "search", "q": query, "cat": KINDS[kind], "apikey": t["key"]})
+        try:
+            root = ET.fromstring(body)
+        except ET.ParseError:
+            raise SourceError("resposta não é Torznab") from None
+        if root.tag == "error":
+            raise SourceError(root.get("description") or "erro do indexador")
+        out = []
+        for item in root.iter("item"):
+            attrs = {a.get("name"): a.get("value") for a in item if a.tag.endswith("}attr")}
+            enclosure = item.find("enclosure")
+            url = attrs.get("magneturl") or (enclosure.get("url") if enclosure is not None else "") or item.findtext("link")
+            if not url:
+                continue
+            extra = lang.from_field(attrs.get("language"))
+            out.append(self.release(
+                item.findtext("title") or "?", item.findtext("jackettindexer") or item.findtext("prowlarrindexer") or t["name"],
+                {"url": url}, size=to_int(item.findtext("size") or attrs.get("size")),
+                seeds=to_int(attrs.get("seeders")), audio=extra, subs=lang.from_field(attrs.get("subs"))))
+        return out
+
+    async def archive(self, query, kind, audio="", title="", year=""):
+        words = re.sub(r"[^\w\s]", " ", title or query)
+        media = {"audio": "audio", "all": "movies OR audio"}.get(kind, "movies")
+        q = f'title:({" AND ".join(words.split())}) AND mediatype:({media}) AND format:"Archive BitTorrent"'
+        if not words.strip():
+            return []
+        if year.isdigit():
+            q += f" AND year:{year}"
+        if audio in lang.ISO:
+            codes = lang.ISO[audio].split() + (lang.ISO["pt"].split() if audio == "pt-BR" else [])
+            q += " AND language:(" + " OR ".join(f'"{c}"' for c in codes) + ")"
+        params = [("q", q), ("rows", "50"), ("output", "json"), ("sort[]", "downloads desc")]
+        params += [("fl[]", f) for f in ("identifier", "title", "language", "item_size", "year", "mediatype")]
+        data = await self.get_json("https://archive.org/advancedsearch.php", params=params)
+        out = []
+        for d in (data.get("response") or {}).get("docs") or []:
+            ident, name = d["identifier"], d.get("title") or d["identifier"]
+            name = name[0] if isinstance(name, list) else str(name)
+            if d.get("year") and str(d["year"]) not in name:
+                name += f" ({d['year']})"
+            out.append(self.release(
+                name, "Internet Archive",
+                {"url": f"https://archive.org/download/{quote(ident)}/{quote(ident)}_archive.torrent"},
+                size=to_int(d.get("item_size")), audio=lang.from_field(d.get("language")),
+                webseed=True, kind="audio" if d.get("mediatype") == "audio" else "movie"))
+        return out
+
+    async def torrent(self, url):
+        """Baixa um .torrent; indexadores podem redirecionar para um magnet."""
+        for _ in range(6):
+            if url.startswith("magnet:"):
+                return url
+            if not url.startswith(("http://", "https://")):
+                raise SourceError("link de torrent inválido")
+            async with self.http.get(url, allow_redirects=False) as r:
+                if r.status in (301, 302, 303, 307, 308):
+                    location = r.headers.get("Location", "")
+                    url = location if location.startswith("magnet:") else urljoin(url, location)
+                    continue
+                if r.status != 200:
+                    raise SourceError(f"torrent indisponível (HTTP {r.status})")
+                return await read_limited(r)
+        raise SourceError("redirecionamentos demais")
