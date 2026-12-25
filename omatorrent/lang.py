@@ -1,7 +1,7 @@
 """Descobre idiomas de áudio/legenda a partir do nome de um release.
 
 É heurística: quem manda é o nome que o uploader deu. Assim que o começo do
-arquivo chega, as faixas reais são lidas com ffprobe (ver engine.py).
+arquivo chega, as faixas reais são lidas com ffprobe e, se preciso, ouvidas (ver tracks.py).
 
 O nome vira uma sequência de palavras (idioma, "sub", "dub", "dual"...) e a
 posição decide: idioma perto de "sub" é legenda, os demais são áudio.

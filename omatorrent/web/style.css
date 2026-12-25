@@ -58,6 +58,11 @@ p{margin:4px 0 10px;max-width:75ch}
 code{color:var(--warn);overflow-wrap:anywhere;user-select:all}
 
 .row{display:block;width:100%;text-align:left;border:0;padding:6px 10px;cursor:pointer}
+.pair{display:flex;align-items:center;gap:8px}
+.pair .row{flex:1;min-width:0}
+.file{border:1px solid var(--line);padding:5px 10px;cursor:pointer}
+.file input{position:absolute;opacity:0;width:1px;height:1px}
+.file:focus-within{border-color:var(--a)}
 .row:hover{background:color-mix(in srgb,var(--a) 10%,transparent);color:inherit}
 .row:focus-visible,.row.on{background:color-mix(in srgb,var(--a) 22%,transparent);outline:0;box-shadow:inset 3px 0 var(--a)}
 .row .t{display:block;overflow-wrap:anywhere}

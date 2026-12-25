@@ -5,6 +5,9 @@ from pathlib import Path
 
 from .collections import FEEDS
 
+# Fontes compartilhadas pelo repositório, usadas na primeira execução (ver share.py).
+SOURCES = Path(__file__).parent.parent / "fontes.json"
+
 # Trackers públicos de anúncio: ajudam magnets a achar peers. Não são usados em
 # arquivos .torrent, para nunca vazar um torrent de tracker privado.
 TRACKERS = [
@@ -64,6 +67,12 @@ class Config:
         self.file = self.dir / "config.json"
         saved = json.loads(self.file.read_text()) if self.file.exists() else {}
         self.data = {**json.loads(json.dumps(DEFAULTS)), **saved}
+        if not saved and SOURCES.is_file():
+            from .share import merge
+            try:
+                self.data |= merge(self.data, json.loads(SOURCES.read_text(encoding="utf-8")))
+            except (OSError, ValueError, TypeError) as e:
+                print(f"não consegui ler {SOURCES.name}: {e}")
 
     def __getitem__(self, key):
         return self.data[key]

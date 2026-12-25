@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 from aiohttp import web
 
-from . import kodi, lang
+from . import kodi, lang, share, tracks
 from .collections import COLLECTIONS
 from .config import Config
 from .direct import Direct
@@ -31,6 +31,7 @@ class App:
         self.cfg = cfg
         self.engine = Engine(cfg, self.auto_subtitles)
         self.direct = Direct(cfg, self.auto_subtitles)
+        self.checking = asyncio.Semaphore(2)
         self.token = secrets.token_hex(16)  # só leitura de /media, para o ffprobe local
 
     # ---------- infraestrutura ----------
@@ -38,7 +39,7 @@ class App:
     async def guard(self, request, handler):
         if not kodi.trusted_host(request.host, self.cfg):
             return web.json_response({"error": "host não permitido; defina public_url"}, status=403)
-        local = request.method == "GET" and request.path.startswith("/media/") \
+        local = request.method == "GET" and request.path.startswith(("/media/", "/check/")) \
             and hmac.compare_digest(request.headers.get("X-Omat-Token", "").encode(), self.token.encode())
         if self.cfg.password and not local and request.path not in PUBLIC:
             given = request.headers.get("Authorization", "").removeprefix("Basic ")
@@ -66,6 +67,7 @@ class App:
         self.engine.stream_source = self.stream_source
         self.direct.http, self.direct.resolve = self.http, self.sources.eduplay_url
         self.direct.stream_source = self.stream_source
+        self.engine.on_tracks = self.direct.on_tracks = self.learn
         await self.engine.start()
         await self.direct.start()
         yield
@@ -73,11 +75,19 @@ class App:
         await self.engine.stop()
         await self.http.close()
 
+    def learn(self, t):
+        found = tracks.verdict(t.meta["tracks"])
+        if found and t.meta.get("item"):
+            self.sources.verdicts.put(t.meta["item"], found)
+
     def stream_source(self, path):
+        return self.local_source("/media/" + quote(str(path.relative_to(self.cfg.downloads))))
+
+    def local_source(self, path):
         host = "127.0.0.1" if self.cfg.host in ("0.0.0.0", "::") else self.cfg.host
         host = f"[{host}]" if ":" in host else host
         return ["-headers", f"X-Omat-Token: {self.token}\r\n",
-                f"http://{host}:{self.cfg.port}/media/{quote(str(path.relative_to(self.cfg.downloads)))}"]
+                f"http://{host}:{self.cfg.port}{path}"]
 
     async def fetch_range(self, url, start, size):
         async with self.http.get(url, headers={"Range": f"bytes={start}-{start + size - 1}"}) as r:
@@ -103,6 +113,11 @@ class App:
         r.add_post("/api/addons", self.addons)
         r.add_post("/api/torznab", self.torznab)
         r.add_get("/api/search", self.search)
+        r.add_post("/api/check", self.check)
+        r.add_get("/check/{key}", self.check_file)
+        r.add_get("/api/sources/test", self.test_source)
+        r.add_get("/api/sources/export", self.export)
+        r.add_post("/api/sources/import", self.import_)
         r.add_get("/api/collection/{name}", self.collection)
         r.add_get("/api/meta", self.meta)
         r.add_get("/api/streams", self.streams)
@@ -151,6 +166,61 @@ class App:
         items, errors = await self.sources.subtitles(self.kind(request), request.query["id"])
         return web.json_response({"subs": [self.sources.remember(x) for x in items], "errors": errors})
 
+    # ---------- verificação ----------
+    async def check(self, request):
+        """Descobre o idioma do áudio de um resultado antes de baixar."""
+        item = self.sources.items.get((await request.json())["id"])
+        if not item:
+            raise EngineError("resultado expirou; refaça a busca")
+        if not shutil.which("ffprobe"):
+            raise EngineError("instale o ffmpeg para verificar o idioma")
+        link, found = item["link"], []
+        async with self.checking:
+            url = await self.sources.listen_url(link)
+            if url:
+                try:
+                    async with asyncio.timeout(120):
+                        found = await tracks.examine([url], self.cfg.dir / "modelos")
+                except TimeoutError:
+                    raise EngineError("o servidor demorou demais para enviar o áudio") from None
+            else:
+                source = await self.torrent_source(link)
+                found = await self.engine.check(source, {"file": link.get("file")},
+                                                lambda key: self.local_source(f"/check/{key}"))
+        if not any(t["type"] == "audio" for t in found):
+            raise EngineError("não consegui ler o áudio deste arquivo")
+        known = tracks.verdict(found)
+        if not known:
+            raise EngineError("não deu para reconhecer o idioma: pouca fala ou confiança baixa" if tracks.can_listen() else
+                              "o arquivo não informa o idioma; rode ./install.sh para ativar o reconhecimento da fala")
+        self.sources.verdicts.put(tracks.identity(link), known)
+        item |= self.sources.checked(known)
+        return web.json_response({k: item[k] for k in ("audio", "silent", "guess", "multi", "checked")})
+
+    async def check_file(self, request):
+        t = self.engine.checks.get(request.match_info["key"])
+        if not t or not t.main:
+            raise web.HTTPNotFound
+        index, path, size = t.main
+        return await self.stream(request, path, t, index, size)
+
+    async def torrent_source(self, link):
+        if "hash" in link:
+            return f"magnet:?xt=urn:btih:{link['hash']}" + "".join("&tr=" + quote(x, safe="") for x in link["trackers"])
+        return await self.sources.torrent(link["url"])
+
+    async def test_source(self, request):
+        q = request.query
+        return web.json_response(await self.sources.test(q["source"], q.get("q", "").strip() or "brasil"))
+
+    async def export(self, _):
+        data, skipped = share.export(self.cfg)
+        return web.json_response({"text": share.dump(data), "skipped": skipped})
+
+    async def import_(self, request):
+        self.cfg.update(**share.merge(self.cfg, await request.json()))
+        return await self.settings(request)
+
     # ---------- torrents ----------
     def owner(self, key):
         return self.direct if key in self.direct.torrents else self.engine
@@ -176,16 +246,12 @@ class App:
             if "stream" in link:
                 raise EngineError("este resultado é um link direto: use Reproduzir no Kodi")
             meta |= {"name": item["name"], "file": link.get("file"), "webseed": item.get("webseed", False),
-                     "captions": link.get("captions", "")}
+                     "captions": link.get("captions", ""), "item": tracks.identity(link)}
             meta["kind"] = meta["kind"] or item.get("kind", "")
             if "http" in link:
                 t = self.direct.add(link, {**meta, "folder": item.get("folder", "")})
                 return web.json_response({"key": t.key})
-            if "hash" in link:
-                source = f"magnet:?xt=urn:btih:{link['hash']}" + "".join(
-                    "&tr=" + quote(x, safe="") for x in link["trackers"])
-            else:
-                source = await self.sources.torrent(link["url"])
+            source = await self.torrent_source(link)
         elif body.get("torrent"):
             source = base64.b64decode(body["torrent"], validate=True)
         else:
@@ -259,8 +325,9 @@ class App:
                                  "public_url", "trackers")},
             "collections": [{"id": k, "name": v[0], "about": v[1]} for k, v in COLLECTIONS.items()] + [
                 {"id": "radios", "name": "Rádios públicas e podcasts", "about": "Episódios recentes de Rádio Senado, Rádio USP, Podcast Unesp e dos que você adicionar"}],
+            "testable": [{"key": k, "name": v} for k, v in self.sources.testable()], "listen": tracks.can_listen(),
             "addons": addons, "languages": lang.NAMES,
-            "torznab": [{"n": i, "name": t["name"], "host": urlsplit(t["url"]).netloc} for i, t in enumerate(c["torznab"])],
+            "torznab": [{"n": i, "name": t["name"], "keyless": not t["key"], "host": urlsplit(t["url"]).netloc} for i, t in enumerate(c["torznab"])],
             "kodi": {"url": c["kodi"]["url"], "user": c["kodi"]["user"], "has_password": bool(c["kodi"]["password"])},
             "media_url": kodi.base_url(c) + "/media/", "downloads": str(c.downloads),
             "protected": bool(c.password), "auth_user": c.user if c.password else ""})

@@ -16,6 +16,8 @@ from aiohttp import ClientError, ClientTimeout
 
 from . import lang
 from .collections import COLLECTIONS
+from .engine import AUDIO, VIDEO
+from .tracks import Verdicts
 
 KINDS = {"movie": "2000", "series": "5000", "audio": "3000", "all": "2000,5000,3000"}
 MAX_BODY = 16 << 20
@@ -78,6 +80,7 @@ def to_int(value):
 class Sources:
     def __init__(self, cfg, http):
         self.cfg, self.http = cfg, http
+        self.verdicts = Verdicts(cfg.dir / "idiomas.json") if hasattr(cfg, "dir") else None
         self.feeds = {}  # url -> (validade, episódios)
         self.manifests = {}  # url -> (expira, manifest)
         # Links ficam no servidor (podem conter chave de API); o navegador só vê o id.
@@ -97,11 +100,92 @@ class Sources:
         if audio and found["guess"]:
             found.update(audio=[], guess=False)
         order = list(lang.NAMES)
-        return self.remember({
-            "name": name, "source": source, "link": link, "size": size, "seeds": seeds,
-            "quality": quality(name), "multi": found["multi"], "guess": found["guess"],
-            "audio": sorted({*found["audio"], *audio}, key=order.index),
-            "subs": sorted({*found["subs"], *subs}, key=order.index), **extra})
+        item = {"name": name, "source": source, "link": link, "size": size, "seeds": seeds,
+                "quality": quality(name), "multi": found["multi"], "guess": found["guess"],
+                "audio": sorted({*found["audio"], *audio}, key=order.index),
+                "subs": sorted({*found["subs"], *subs}, key=order.index), **extra}
+        known = self.verdicts and self.verdicts.get(link)
+        return self.remember({**item, **(self.checked(known) if known else {})})
+
+    @staticmethod
+    def checked(verdict):
+        """O que foi lido no próprio arquivo vale mais que nome e descrição."""
+        return {"audio": verdict["audio"], "silent": verdict["silent"], "guess": False, "multi": False, "checked": True}
+
+    async def listen_url(self, link):
+        """Endereço HTTP do áudio ou vídeo, para ouvir sem baixar. None se só existe por torrent."""
+        if link.get("ref"):
+            return await self.eduplay_url(link["ref"])
+        url = link.get("listen") or link.get("http") or link.get("stream")
+        if url or not link.get("url", "").startswith("https://archive.org/download/"):
+            return url
+        ident = link["url"].split("/")[4]
+        data = await self.get_json(f"https://archive.org/metadata/{ident}/files")
+        files = [(f["name"], to_int(f.get("size"))) for f in data.get("result") or [] if f.get("name")]
+        for kinds in (VIDEO, AUDIO):
+            media = [f for f in files if "." + f[0].rpartition(".")[2].lower() in kinds]
+            if media:
+                # A menor versão do arquivo principal tem o mesmo áudio e chega mais rápido.
+                stem = max(media, key=lambda f: f[1])[0].rpartition(".")[0]
+                stem = re.sub(r"(?:_512kb|_vbr|_64kb|\.ia|_hd)$", "", stem, flags=re.I)
+                name = min((f for f in media if f[0].startswith(stem)), key=lambda f: f[1])[0]
+                return f"https://archive.org/download/{ident}/{quote(name)}"
+        raise SourceError("nenhum áudio ou vídeo neste item")
+
+    # ---------- teste ----------
+    def testable(self):
+        """[(chave, nome)] de tudo que está ligado."""
+        fixed = [("archive", "Internet Archive"), ("peertube", "PeerTube"), ("eduplay", "EduPlay")]
+        return [x for x in fixed if self.cfg[x[0]]] \
+            + [(f"addon:{i}", f"addon {urlsplit(u).hostname}") for i, u in enumerate(self.cfg["addons"])] \
+            + [(f"torznab:{i}", t["name"]) for i, t in enumerate(self.cfg["torznab"])] \
+            + [(f"podcast:{i}", self.feed_name(u)) for i, u in enumerate(self.cfg["podcasts"])]
+
+    async def test(self, key, query):
+        """Usa a fonte de verdade e conta o que voltou."""
+        start, out = time.monotonic(), {"ok": True, "error": "", "note": "", "count": 0}
+        try:
+            async with asyncio.timeout(30):
+                kind, _, n = key.partition(":")
+                if kind == "addon":
+                    out |= await self.test_addon(self.cfg["addons"][int(n)], query)
+                else:
+                    if kind == "podcast":
+                        url = self.cfg["podcasts"][int(n)]
+                        self.feeds.pop(url, None)
+                        items = [self.episode(x) for x in await self.feed(url)]
+                    elif kind == "torznab":
+                        items = await self.torznab(self.cfg["torznab"][int(n)], query, "all")
+                    elif kind in ("archive", "peertube"):
+                        items = await getattr(self, kind)(query, "all")
+                    else:
+                        items = await self.eduplay(query)
+                    known = sum(bool(x["audio"]) for x in items)
+                    out |= {"count": len(items), "note": f"{len(items)} resultados, {known} com idioma" if items
+                            else "respondeu, mas sem resultados"}
+        except (SourceError, ClientError, TimeoutError, ValueError, KeyError, TypeError, AttributeError) as e:
+            out |= {"ok": False, "error": str(e) if isinstance(e, SourceError) else
+                    "não respondeu a tempo" if isinstance(e, TimeoutError) else f"falhou ({type(e).__name__})"}
+        return {**out, "ms": round((time.monotonic() - start) * 1000)}
+
+    async def test_addon(self, url, query):
+        self.manifests.pop(url, None)
+        m, notes, total = await self.manifest(url), [], 0
+        # Obras em domínio público nos EUA e uma série antiga, comuns em qualquer catálogo.
+        for resource, field, label in (("stream", "streams", "streams"), ("subtitles", "subtitles", "legendas")):
+            for kind, id_ in (("movie", "tt0063350"), ("series", "tt0052520:1:1")):
+                if self.supports(m, resource, kind, id_):
+                    data = await self.get_json(urljoin(url, f"{resource}/{kind}/{id_}.json"))
+                    total += len(data.get(field) or [])
+                    notes.append(f"{len(data.get(field) or [])} {label} ({'filme' if kind == 'movie' else 'série'})")
+        for c in m.get("catalogs") or []:
+            extra = {e.get("name") for e in c.get("extra") or []} | set(c.get("extraSupported") or [])
+            if "search" in extra:
+                data = await self.get_json(urljoin(
+                    url, f"catalog/{quote(str(c['type']))}/{quote(str(c['id']))}/search={quote(query, safe='')}.json"))
+                total += len(data.get("metas") or [])
+                notes.append(f"{len(data.get('metas') or [])} títulos ({c['type']})")
+        return {"count": total, "note": ", ".join(notes) or "manifesto ok; este addon não tem busca para testar"}
 
     async def get(self, url, **kw):
         async with self.http.get(url, **kw) as r:
@@ -391,6 +475,8 @@ class Sources:
         captions = {lang.normalize(c.get("id") if isinstance(c, dict) else c) for c in v.get("captionLanguages") or []} - {None}
         if captions:
             link["captions"] = url + "/captions"
+        if best and public_https(best.get("fileUrl")):
+            link["listen"] = best["fileUrl"]
         spoken = lang.normalize((v.get("language") or {}).get("id"))
         likes, dislikes = to_int(v.get("likes")), to_int(v.get("dislikes"))
         votes = likes + dislikes
@@ -443,7 +529,7 @@ class Sources:
             {"http": best["url"], "ext": "." + best["fileFormat"].lower(), "ref": f"{d['id']}/{best['id']}", "captions": captions},
             size=to_int(best.get("fileSize")), subs={c["lang"] for c in captions}, popularity=to_int(d.get("qtAccess")),
             hosted=True, kind="video")
-        if not item["audio"]:  # a plataforma não informa o idioma falado
+        if not item["audio"] and not item.get("silent"):  # a plataforma não informa o idioma falado
             item |= {"audio": ["pt-BR"], "guess": True}
         return {**item, "quality": f"{height(best)}p" if height(best) else ""}
 

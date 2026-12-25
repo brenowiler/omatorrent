@@ -72,7 +72,7 @@ class Direct(Engine):
         if not t.flushed and (not t.task or t.task.done()):
             t.error = ""
             t.task = self.spawn(self.run(t))
-            if not t.meta["tracks"]:
+            if not t.meta.get("heard"):
                 self.spawn(self.probe(t))
 
     # ---------- comandos ----------
@@ -155,7 +155,7 @@ class Direct(Engine):
             t.flushed, t.size = True, t.done
             t.meta |= {"complete": True, "size": t.size}
             self.save_meta(t)
-            if not t.meta["tracks"]:
+            if not t.meta.get("heard"):
                 self.spawn(self.probe(t))
         except OSError as e:
             t.error = f"não consegui gravar: {e.strerror}"

@@ -61,20 +61,41 @@ function visible(items) {
     .map((r, i) => [order(r), i, r]).sort((x, y) => y[0] - x[0] || x[1] - y[1]).map(x => x[2]);
 }
 
+// O nome não diz o idioma: dá para ler o próprio arquivo, e ouvir a fala se for preciso.
+const unknown = r => !r.checked && (!r.audio.length || r.guess);
+const redraw = () => { keepFocus('#results', renderResults); keepFocus('#detail', renderDetail); };
+async function check(r) {
+  if (r.checking) return;
+  r.checking = true; r.failed = ''; redraw();
+  try { Object.assign(r, await api('check', {id: r.id})); } catch (e) { r.failed = e.message; }
+  r.checking = false; redraw();
+}
+async function checkMany(items) {
+  const queue = [...items];
+  await Promise.all([1, 2].map(async () => { while (queue.length) await check(queue.shift()); }));
+}
 function releaseRow(r) {
+  const row = releaseButton(r);
+  return !unknown(r) ? row : el('div', {class: 'pair'}, row,
+    el('button', {disabled: !!r.checking, title: 'Descobre o idioma do áudio sem baixar tudo', onclick: () => check(r)}, r.checking ? 'ouvindo…' : 'idioma?'));
+}
+function releaseButton(r) {
   return el('button', {class: 'row', onclick: run(() => r.direct ? play({id: r.id}) : download(r))},
     el('span', {class: 't'}, r.name),
     el('span', {class: 'm'},
       el('span', {}, r.source), r.quality && el('span', {}, r.quality), r.size ? el('span', {}, size(r.size)) : null,
       r.seeds != null && el('span', {class: r.seeds ? 'ok' : 'bad'}, `${r.seeds} seeds`), (r.webseed || r.hosted) && el('span', {class: 'ok'}, 'servidor direto'),
       r.votes ? el('span', {class: 'warn'}, `★ ${r.rating.toFixed(1).replace('.', ',')} (${r.votes})`) : null, r.popularity ? el('span', {}, `${count(r.popularity)} ${r.source === 'Internet Archive' ? 'downloads' : 'visualizações'}`) : null,
-      el('span', {class: r.audio.length ? 'tag' : ''}, 'áudio ' + (r.audio.map(langName).join(', ') || (r.multi ? 'multi' : '?')) + (r.guess ? ' (provável)' : '')),
+      el('span', {class: r.audio.length ? 'tag' : ''}, 'áudio ' + (r.audio.map(langName).join(', ') || (r.silent ? 'sem fala' : r.multi ? 'multi' : '?')) + (r.guess ? ' (provável)' : r.checked && !r.silent ? ' ✓' : '')),
       r.subs.length ? el('span', {class: 'tag sub'}, 'leg. ' + r.subs.map(langName).join(', ')) : null,
-      r.direct && el('span', {class: 'warn'}, 'link direto: toca no Kodi')));
+      r.failed && el('span', {class: 'warn'}, r.failed), r.direct && el('span', {class: 'warn'}, 'link direto: toca no Kodi')));
 }
 function releaseList(items, empty) {
   const shown = visible(items), hidden = items.length - shown.length;
-  return [...shown.slice(0, 200).map(releaseRow),
+  // Em lote só o que vem de servidor: torrents envolveriam os peers de cada um.
+  const open = shown.filter(r => unknown(r) && !r.failed && (r.webseed || r.hosted)).slice(0, 10), busy = items.some(r => r.checking);
+  return [open.length > 1 || busy ? el('div', {class: 'acts'}, el('button', {disabled: busy, onclick: () => checkMany(open)}, busy ? 'identificando idiomas…' : `identificar o idioma de ${open.length} resultados`)) : null,
+    ...shown.slice(0, 200).map(releaseRow),
     !shown.length && el('p', {class: 'dim'}, empty),
     hidden ? el('p', {class: 'dim'}, `${hidden} fora do filtro de idioma.`) : null];
 }
@@ -221,13 +242,13 @@ function missing(t) {
 }
 function torrentDetail(t) {
   const act = (name, body = {}) => run(async () => { await api(`torrents/${t.key}/${name}`, body); await refresh(); });
-  const tracks = kind => [...new Set(t.tracks.filter(x => x.type === kind).map(x => x.lang ? langName(x.lang) : 'sem idioma'))].join(', ');
+  const tracks = kind => [...new Set(t.tracks.filter(x => x.type === kind).map(x => x.lang ? langName(x.lang) + (x.heard ? ' (reconhecido pela fala)' : '') : x.silent ? 'sem fala' : 'idioma não identificado'))].join(', ');
   return [el('h2', {}, t.title || t.name), t.error && el('p', {class: 'bad'}, t.error),
     el('div', {class: 'acts'},
       el('button', {class: 'main', onclick: run(() => play({key: t.key}))}, 'reproduzir no Kodi'),
       t.state === 'pausado' || t.state === 'erro' ? el('button', {onclick: act('resume')}, 'retomar') : t.state !== 'concluído' && el('button', {onclick: act('pause')}, 'pausar'),
       el('button', {class: 'bad', onclick: () => removeMenu(t)}, 'remover')),
-    !t.tracks.length && t.probing ? el('p', {class: 'dim'}, 'lendo os idiomas do arquivo…') : null, missing(t),
+    t.probing && !t.tracks.some(x => x.lang) ? el('p', {class: 'dim'}, 'identificando o idioma do arquivo…') : null, missing(t),
     t.tracks.length ? [el('h3', {}, 'faixas no arquivo'), el('p', {}, `áudio: ${tracks('audio') || 'nenhum'}`, el('br'), `legendas embutidas: ${tracks('subtitle') || 'nenhuma'}`)] : null,
     t.subs.length ? [el('h3', {}, 'legendas baixadas'), t.subs.map(s => el('p', {}, s.name))] : null,
     el('h3', {}, 'arquivos'), !t.files.length && el('p', {class: 'dim'}, 'buscando metadados nos peers…'),
@@ -271,18 +292,56 @@ async function save(path, body, msg) {
 const removable = (name, sub, path, n, cls = 'dim') => el('div', {class: 'line'}, el('div', {}, name, el('div', {class: cls}, sub)),
   el('button', {class: 'bad', onclick: run(() => save(path, {remove: n}, 'Removido.')), 'aria-label': 'Remover ' + name}, 'remover'));
 
+// ---------- teste das fontes ----------
+async function testSources(q) {
+  S.tests = {};
+  const queue = [...S.cfg.testable];
+  renderTests();
+  await Promise.all([1, 2, 3, 4, 5].map(async () => {
+    while (queue.length) {
+      const {key} = queue.shift();
+      S.tests[key] = await api('sources/test?' + new URLSearchParams({source: key, q})).catch(e => ({ok: false, error: e.message, ms: 0}));
+      renderTests();
+    }
+  }));
+}
+function renderTests() {
+  put('#tests', S.cfg.testable.map(({key, name}) => {
+    const t = S.tests?.[key];
+    if (!S.tests) return null;
+    const cls = !t ? 'dim' : !t.ok ? 'bad' : t.count ? 'ok' : 'warn';
+    return el('div', {class: 'line'}, el('div', {}, name, el('div', {class: cls}, !t ? 'testando…' : t.error || t.note)), t && el('span', {class: 'dim'}, `${(t.ms / 1000).toFixed(1).replace('.', ',')} s`));
+  }));
+}
+const exportSources = run(async () => {
+  const {text, skipped} = await api('sources/export');
+  const url = URL.createObjectURL(new Blob([text], {type: 'application/json'}));
+  el('a', {href: url, download: 'fontes.json'}).click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  toast(skipped.length ? `Ficaram de fora, por parecer ter credencial: ${skipped.join('; ')}` : 'fontes.json salvo, sem chaves.');
+});
+const importSources = run(async e => {
+  const file = e.target.files[0];
+  if (file) await save('sources/import', JSON.parse(await file.text()), 'Fontes somadas às atuais.');
+});
+
 function renderConfig() {
   const c = S.cfg;
   document.documentElement.dataset.theme = c.theme;
   $('meta[name=theme-color]').content = getComputedStyle(document.documentElement).getPropertyValue('--bg').trim();
-  put('#addons', el('p', {class: 'dim'}, 'Cole a URL do manifesto de qualquer addon do Stremio. Links stremio:// também servem.'),
+  put('#addons', el('h3', {}, 'testar as fontes'),
+    el('form', {class: 'form', onsubmit: run(async e => { e.preventDefault(); await testSources(e.target.q.value); })}, field('Palavra usada no teste', {name: 'q', value: 'brasil'}), el('button', {class: 'main'}, 'testar todas')),
+    el('div', {id: 'tests'}),
+    el('h3', {}, 'levar as fontes para outro lugar'), el('p', {class: 'dim'}, 'O arquivo fontes.json sai sem chaves de API. Na raiz do projeto, ele é carregado na primeira execução.'),
+    el('div', {class: 'acts'}, el('button', {onclick: exportSources}, 'exportar'), el('label', {class: 'file'}, 'importar', el('input', {type: 'file', accept: '.json', onchange: importSources}))),
+    el('h3', {}, 'addons'), el('p', {class: 'dim'}, 'Cole a URL do manifesto de qualquer addon do Stremio. Links stremio:// também servem.'),
     form('instalar addon', [field('URL do manifest.json', {name: 'url', required: true, placeholder: 'https://…/manifest.json'})], d => save('addons', d, 'Addon instalado.')),
     c.addons.map(a => removable(a.name, a.error ? `${a.host}: ${a.error}` : `${a.host}  fornece ${a.resources.join(', ')}`, 'addons', a.n, a.error ? 'bad' : 'dim')));
   put('#indexers', el('h3', {}, 'indexadores (torznab)'),
     el('p', {class: 'dim'}, 'O Jackett e o Prowlarr traduzem centenas de trackers, públicos e privados. No Jackett, um endereço só cobre todos os que você configurou:'),
     el('p', {}, el('code', {}, 'http://localhost:9117/api/v2.0/indexers/all/results/torznab/api')),
     form('testar e adicionar', [field('Nome', {name: 'name', placeholder: 'Jackett'}), field('Endereço torznab', {name: 'url', required: true}), field('Chave de API', {name: 'key', type: 'password', autocomplete: 'off'})], d => save('torznab', d, 'Indexador adicionado.')),
-    c.torznab.map(t => removable(t.name, t.host, 'torznab', t.n)),
+    c.torznab.map(t => removable(t.name, t.host + (t.keyless ? ': sem chave de API; remova e adicione de novo com a chave' : ''), 'torznab', t.n, t.keyless ? 'warn' : 'dim')),
     el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.archive, onchange: run(e => save('settings', {archive: e.target.checked}))}), el('div', {}, 'Internet Archive', el('div', {class: 'dim'}, 'acervo livre e em domínio público, sem configuração'))),
     el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.peertube, onchange: run(e => save('settings', {peertube: e.target.checked}))}), el('div', {}, 'PeerTube', el('div', {class: 'dim'}, 'vídeos independentes, com idioma e legendas informados pelo autor'))),
     el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.eduplay, onchange: run(e => save('settings', {eduplay: e.target.checked}))}), el('div', {}, 'EduPlay', el('div', {class: 'dim'}, 'vídeos de universidades brasileiras que permitem download'))),
@@ -290,6 +349,7 @@ function renderConfig() {
     form('salvar podcasts', [field('Um por linha', {name: 'podcasts', rows: 7, value: c.podcasts.join('\n')})], d => save('settings', {podcasts: d.podcasts.split('\n')})),
     el('h3', {}, 'trackers de anúncio'), el('p', {class: 'dim'}, 'Somados a links magnet para achar mais peers. Nunca são usados em arquivos .torrent.'),
     form('salvar trackers', [field('Um por linha', {name: 'trackers', rows: 7, value: c.trackers.join('\n')})], d => save('settings', {trackers: d.trackers.split('\n')})));
+  renderTests();
   put('#kodi', el('h3', {}, 'ver os arquivos no Kodi'), el('p', {}, 'Em Vídeos, Arquivos, Adicionar vídeos, digite este endereço:'), el('p', {}, el('code', {}, c.media_url)),
     el('p', {class: 'dim'}, c.protected ? `Usuário ${c.auth_user} e a senha definida em OMAT_PASSWORD.` : 'Sem senha: qualquer aparelho da rede acessa. Defina OMAT_PASSWORD para proteger.'),
     el('h3', {}, 'controlar o Kodi daqui'), el('p', {class: 'dim'}, 'No Kodi, ative Ajustes, Serviços, Controle, Permitir controle remoto via HTTP.'),

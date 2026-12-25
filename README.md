@@ -52,6 +52,24 @@ EduPlay e podcasts são baixados por HTTP, sem torrent, com pausa e retomada. O 
 
 Addons que devolvem link direto em vez de torrent só tocam no Kodi; não são baixados.
 
+### Testar
+
+Na área 3, **testar todas** usa cada fonte de verdade e mostra se respondeu, em quanto tempo, quantos resultados trouxe e quantos informam o idioma. No terminal:
+
+```bash
+.venv/bin/python -m omatorrent testar brasil
+```
+
+### Publicar suas fontes
+
+O que você adiciona na interface fica em `~/.config/omatorrent/config.json`, fora do repositório, porque ali há chaves. Para levar as fontes, gere o `fontes.json`:
+
+```bash
+.venv/bin/python -m omatorrent exportar
+```
+
+Chaves de API nunca entram, e endereços que parecem ter credencial (addons configurados, passkeys, RSS privado) ficam de fora e são listados. Confira o arquivo antes do commit. Numa instalação nova ele é carregado sozinho; numa existente, use **importar** na área 3. Depois, os indexadores precisam da chave de novo.
+
 ## Aplicativo
 
 O omatorrent é um webapp instalável. No Chrome, Chromium, Edge ou Brave, use o botão **instalar** da área 4. Ele abre em janela própria, pode receber links `magnet:` e arquivos `.torrent`, e segue o tema escolhido.
@@ -66,12 +84,20 @@ No iPhone, use Compartilhar > Adicionar à Tela de Início. O aplicativo é a in
 
 ## Idiomas
 
-Antes do download, o idioma é deduzido do nome e da descrição do release: "Dublado", "iTA-ENG", "Eng Subs", linhas "🔊 / 💬" e bandeiras. São 41 idiomas. É um palpite, por isso:
+O idioma de cada resultado vem do nome e da descrição: "Dublado", "iTA-ENG", "Eng Subs", linhas "🔊 / 💬" e bandeiras. São 41 idiomas. É um palpite, por isso:
 
 - **provável** marca o português deduzido do contexto, como "Dual Áudio" sem dizer quais línguas;
-- **?** ou **multi** indica que o nome não informa; a opção "incluir sem idioma informado" mostra ou esconde esses.
+- **?** ou **multi** indica que o nome não informa.
 
-Logo no começo do download, o `ffprobe` lê as faixas reais do arquivo e a área 2 mostra os idiomas verdadeiros. Se nenhum for o do filtro de áudio, aparece um aviso, a tempo de cancelar. Arquivos sem idioma marcado nas faixas continuam sem resposta.
+Nesses casos, o botão **idioma?** confere o próprio arquivo sem baixá-lo inteiro. Primeiro lê as etiquetas das faixas; se elas não dizem, ouve até três trechos de 25 segundos e reconhece a língua falada. **✓** marca o que foi conferido, e o resultado fica guardado para as próximas buscas. Quando vários resultados vêm de servidor direto, um botão confere até 10 de uma vez.
+
+Durante o download a mesma verificação é automática, e a área 2 avisa se não houver áudio no idioma do filtro, a tempo de cancelar.
+
+O reconhecimento usa o Whisper no seu computador; nenhum áudio sai dele. O `install.sh` instala o necessário, e o modelo (145 MB) é baixado do Hugging Face no primeiro uso. Limites:
+
+- não diferencia português do Brasil e de Portugal;
+- em música cantada ou com pouca fala, pode não responder. Prefere não responder a chutar;
+- num torrent, conferir gasta de 20 a 40 MB, e seu IP fica visível para os peers, como em um download.
 
 Legendas nos idiomas marcados na área 4 são baixadas junto com o vídeo quando você escolhe o filme ou episódio pela lista de títulos, e salvas ao lado dele com o nome que o Kodi reconhece.
 

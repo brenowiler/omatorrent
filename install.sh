@@ -14,6 +14,13 @@ if ! .venv/bin/python -c 'import libtorrent, aiohttp' 2>/dev/null; then
   }
 fi
 
+# Reconhecimento da fala, opcional: sem ele o idioma vem só do nome e das etiquetas do arquivo.
+if ! .venv/bin/python -c 'import faster_whisper' 2>/dev/null; then
+  .venv/bin/python -m pip install -r requirements-voz.txt ||
+    echo "Aviso: não consegui instalar o reconhecimento da fala; o resto funciona sem ele." >&2
+fi
+command -v ffmpeg >/dev/null || echo "Aviso: instale o ffmpeg para identificar idiomas (sudo pacman -S ffmpeg)." >&2
+
 unit="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/omatorrent.service"
 env="$HOME/.config/omatorrent/env"
 mkdir -p "$(dirname "$unit")" "$(dirname "$env")"

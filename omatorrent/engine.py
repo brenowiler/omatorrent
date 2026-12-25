@@ -11,7 +11,7 @@ from urllib.parse import quote
 
 import libtorrent as lt
 
-from . import lang
+from . import tracks
 from .config import write_private
 
 VIDEO = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".webm", ".ogv", ".mpg", ".mpeg", ".ts", ".m2ts", ".wmv"}
@@ -64,6 +64,8 @@ class Torrent:
         self.key, self.handle, self.meta = key, handle, meta
         self.info = handle.torrent_file()
         self.flushed = False  # tudo que foi pedido já está no disco
+        self.main = None  # nas verificações: (índice, caminho, tamanho) do arquivo lido
+        self.ahead = READAHEAD
         self.probing = False
         self.patching = False
 
@@ -89,7 +91,9 @@ class Engine:
         self.archive_hashes = None  # corrotina (item) -> {arquivo: md5}
         self.stream_source = None  # caminho -> argumentos do ffprobe para ler um arquivo incompleto
         self.on_ready = on_ready  # corrotina chamada quando os arquivos ficam conhecidos
+        self.on_tracks = None  # chamada quando os idiomas são lidos
         self.torrents = {}
+        self.checks = {}  # verificações de idioma em curso, fora da lista de downloads
         self.readers = {}  # (key, peça) -> [Future]
         self.saving = set()
         self.tasks = set()
@@ -105,6 +109,7 @@ class Engine:
             "strict_end_game_mode": False,
         })
         self.apply_limits()
+        shutil.rmtree(self.cfg.dir / "checagem", ignore_errors=True)  # sobra de uma queda
         for f in sorted(self.state.glob("*.json")):
             try:
                 self.restore(f)
@@ -124,7 +129,7 @@ class Engine:
         t.flushed = bool(meta.get("sealed"))
         self.torrents[f.stem] = t
         self.spawn(self.patch(t))
-        if not meta["tracks"]:
+        if not meta.get("heard"):
             self.spawn(self.probe(t))
 
     def spawn(self, coro):
@@ -178,7 +183,7 @@ class Engine:
             await asyncio.sleep(0.1)
 
     def by_handle(self, handle):
-        return next((t for t in self.torrents.values() if t.handle == handle), None)
+        return next((t for t in [*self.torrents.values(), *self.checks.values()] if t.handle == handle), None)
 
     def alerts(self):
         for a in self.session.pop_alerts():
@@ -194,10 +199,10 @@ class Engine:
             elif isinstance(a, lt.torrent_finished_alert):
                 t.handle.flush_cache()
             elif isinstance(a, lt.cache_flushed_alert):
-                if t.handle.status().is_finished and not t.flushed:
+                if t.handle.status().is_finished and not t.flushed and self.checks.get(t.key) is not t:
                     t.flushed = True
                     self.save_resume(t)
-                    if not t.meta["tracks"]:
+                    if not t.meta.get("heard"):
                         self.spawn(self.probe(t))
             elif isinstance(a, lt.save_resume_data_alert):
                 write_private(self.state / f"{t.key}.fastresume", lt.write_resume_data_buf(a.params))
@@ -217,6 +222,8 @@ class Engine:
     def ready(self, t):
         """Metadados conhecidos: escolhe arquivos e dispara as legendas."""
         t.info = t.handle.torrent_file()
+        if self.checks.get(t.key) is t:
+            return
         fs = t.info.files()
         files = [(fs.file_path(i), fs.file_size(i)) for i in range(fs.num_files())]
         want = pick_files(files, t.meta)
@@ -228,8 +235,7 @@ class Engine:
         if self.on_ready:
             self.spawn(self.on_ready(t))
 
-    def add(self, source, meta):
-        """`source`: bytes de um .torrent ou magnet URI."""
+    def parse(self, source):
         try:
             if isinstance(source, bytes):
                 p = lt.load_torrent_buffer(source)
@@ -241,7 +247,14 @@ class Engine:
                 p.tracker_tiers = list(p.tracker_tiers) + [1] * len(extra)
         except (RuntimeError, ValueError) as e:
             raise EngineError(f"torrent inválido: {e}") from None
+        return p
+
+    def add(self, source, meta):
+        """`source`: bytes de um .torrent ou magnet URI."""
+        p = self.parse(source)
         key = str(p.info_hashes.get_best())
+        if key in self.checks:
+            self.drop_check(self.checks[key])
         if key in self.torrents:
             old = self.torrents[key]
             if old.info:  # outro episódio do mesmo pacote: soma aos arquivos já pedidos
@@ -304,7 +317,7 @@ class Engine:
         self.spawn(self.patch(t))
         main = self.main_file(t)
         if main and main[0] != t.meta.get("probed"):  # outro vídeo principal, outras faixas
-            t.meta["tracks"] = []
+            t.meta["tracks"], t.meta["heard"] = [], False
             self.spawn(self.probe(t))
 
     def remove(self, key, files=False):
@@ -418,7 +431,7 @@ class Engine:
             t.meta["sealed"] = t.flushed = True
             self.save_meta(t)
             self.save_resume(t)
-            if not t.meta["tracks"]:
+            if not t.meta.get("heard"):
                 self.spawn(self.probe(t))
         finally:
             if self.torrents.get(t.key) is t and not t.meta.get("paused"):
@@ -467,17 +480,19 @@ class Engine:
         t.handle.clear_piece_deadlines()  # após um salto, o trecho antigo não disputa banda
         while start < end:
             at = t.info.map_file(index, start, 1)
-            ahead = max(1, READAHEAD // size)
+            ahead = max(1, t.ahead // size)
             last = t.info.map_file(index, end - 1, 1).piece
             for n, p in enumerate(range(at.piece, min(at.piece + ahead, last + 1, total))):
                 if not t.handle.have_piece(p):
+                    if t.main:
+                        t.handle.piece_priority(p, 7)
                     t.handle.set_piece_deadline(p, n * 300)
             limit, turn = time.monotonic() + timeout, 0
             while not t.handle.have_piece(at.piece):
                 turn += 1
                 if turn % 20 == 0:  # outro leitor pode ter limpado os prazos
                     t.handle.set_piece_deadline(at.piece, 0)
-                if self.torrents.get(t.key) is not t or t.meta.get("paused") or time.monotonic() > limit:
+                if t not in (self.torrents.get(t.key), self.checks.get(t.key)) or t.meta.get("paused") or time.monotonic() > limit:
                     raise EngineError("trecho ainda não disponível")
                 await asyncio.sleep(0.1)
             future = asyncio.get_running_loop().create_future()
@@ -494,13 +509,13 @@ class Engine:
 
     # ---------- faixas e legendas ----------
     async def probe(self, t):
-        """Lê os idiomas verdadeiros com ffprobe, já no começo do download.
+        """Lê os idiomas verdadeiros, já no começo do download.
 
-        Enquanto o arquivo está incompleto o ffprobe lê pela própria pasta de mídia, que
-        prioriza as poucas peças necessárias (cabeçalho e, em alguns formatos, o fim).
+        Enquanto o arquivo está incompleto a leitura passa pela própria pasta de mídia, que
+        prioriza as poucas peças necessárias: cabeçalho, em alguns formatos o fim e, se as
+        faixas não dizem o idioma, os trechos a ouvir.
         """
-        exe = shutil.which("ffprobe")
-        if not exe or t.probing:
+        if not shutil.which("ffprobe") or t.probing:
             return
         t.probing = True
         try:
@@ -511,40 +526,84 @@ class Engine:
                 if not main:
                     return
                 index, path = main
-                if t.flushed:
+                whole = t.flushed
+                if whole:
                     source = ["file:" + str(path)]
                 elif self.stream_source:
                     source = self.stream_source(path)
                 else:
                     return
-                found = await self.run_ffprobe(exe, source)
-                now = self.torrents.get(t.key) is t and self.main_file(t)
-                if found and now and now[0] == index:
-                    t.meta["tracks"], t.meta["probed"] = found, index
-                    self.save_meta(t)
-                    return
-                if t.flushed and source[0].startswith("file:"):
-                    return  # arquivo completo e ilegível: insistir não muda nada
+                found, duration = await tracks.read(source)
+                if found and self.keep_tracks(t, index, found):
+                    done = await tracks.listen(source, found, duration, self.cfg.dir / "modelos")
+                    # Sem o modelo instalado, fica para quando ele existir.
+                    if self.keep_tracks(t, index, found, done or whole and tracks.can_listen()) and t.meta["heard"]:
+                        return
+                if whole:
+                    return  # arquivo completo: insistir não muda nada
                 await asyncio.sleep(wait)
         finally:
             t.probing = False
 
-    @staticmethod
-    async def run_ffprobe(exe, source):
-        proc = await asyncio.create_subprocess_exec(
-            exe, "-v", "error", "-show_entries", "stream=codec_type,codec_name:stream_tags=language,title",
-            "-of", "json", *source, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    def keep_tracks(self, t, index, found, heard=False):
+        now = self.torrents.get(t.key) is t and self.main_file(t)
+        if not now or now[0] != index:
+            return False
+        t.meta |= {"tracks": found, "probed": index, "heard": heard}
+        self.save_meta(t)
+        if self.on_tracks:
+            self.on_tracks(t)
+        return True
+
+    # ---------- verificação antes de baixar ----------
+    async def check(self, source, meta, address):
+        """Baixa só o necessário para saber o idioma e apaga em seguida. `address`: chave -> origem do ffprobe."""
+        p = self.parse(source)
+        key = str(p.info_hashes.get_best())
+        if key in self.torrents:
+            raise EngineError("este torrent já está nos downloads; veja o idioma lá")
+        if key in self.checks:
+            raise EngineError("este torrent já está sendo verificado")
+        folder = self.cfg.dir / "checagem" / key
+        folder.mkdir(parents=True, exist_ok=True)
+        p.save_path = str(folder)
+        p.flags &= ~(lt.torrent_flags.auto_managed | lt.torrent_flags.paused)  # não espera na fila
+        # Nenhum arquivo é pedido, só os trechos lidos. Sem isto, os seeds seriam dispensados a cada pausa.
+        self.session.apply_settings({"close_redundant_connections": False})
+        t = Torrent(key, self.session.add_torrent(p), {**meta, "path": str(folder)})
+        self.checks[key] = t
+        t.ahead = 3 << 20
         try:
-            out, _ = await asyncio.wait_for(proc.communicate(), 120)
-            streams = json.loads(out or b"{}").get("streams", [])
-        except (TimeoutError, ValueError):
-            return []
+            async with asyncio.timeout(120):
+                while not t.info:
+                    await asyncio.sleep(0.2)
+                fs = t.info.files()
+                files = [(fs.file_path(i), fs.file_size(i)) for i in range(fs.num_files())]
+                want = pick_files(files, meta) or range(len(files))
+                media = [i for i in want if PurePosixPath(files[i][0]).suffix.lower() in VIDEO | AUDIO]
+                if not media:
+                    raise EngineError("nenhum áudio ou vídeo neste torrent")
+                main = max(media, key=lambda i: files[i][1])
+                t.handle.prioritize_files([0] * len(files))
+                t.main = main, t.root / files[main][0], files[main][1]
+                return await tracks.examine(address(key), self.cfg.dir / "modelos")
+        except TimeoutError:
+            raise EngineError("os peers não enviaram o trecho a tempo") from None
         finally:
-            if proc.returncode is None:
-                proc.kill()
-                await proc.wait()
-        return [{"type": s["codec_type"], "codec": s.get("codec_name", ""), "lang": lang.track(s.get("tags") or {})}
-                for s in streams if s.get("codec_type") in ("audio", "subtitle")]
+            self.drop_check(t)
+
+    def drop_check(self, t):
+        if self.checks.get(t.key) is t:
+            del self.checks[t.key]
+            if not self.checks:
+                self.session.apply_settings({"close_redundant_connections": True})
+            self.session.remove_torrent(t.handle, lt.session.delete_files)
+            self.spawn(self.clean(t.root))
+
+    @staticmethod
+    async def clean(folder):
+        await asyncio.sleep(2)
+        shutil.rmtree(folder, ignore_errors=True)
 
     def save_subtitle(self, t, code, data):
         """Grava `<vídeo>.<idioma>.srt` ao lado do vídeo, como o Kodi espera."""
