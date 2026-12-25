@@ -43,7 +43,7 @@ Addons que devolvem link direto (HTTP) em vez de torrent só tocam no Kodi; não
 
 ## Idiomas
 
-Antes do download, o idioma é deduzido do nome e da descrição do release: "Dublado", "iTA-ENG", "Eng Subs", linhas "🔊 / 💬" e bandeiras. São 36 idiomas. É um palpite, por isso:
+Antes do download, o idioma é deduzido do nome e da descrição do release: "Dublado", "iTA-ENG", "Eng Subs", linhas "🔊 / 💬" e bandeiras. São 41 idiomas. É um palpite, por isso:
 
 - **provável** marca o português deduzido do contexto, como "Dual Áudio" sem dizer quais línguas;
 - **?** ou **multi** indica que o nome não informa; a opção "incluir sem idioma informado" mostra ou esconde esses.
