@@ -91,7 +91,9 @@ O idioma de cada resultado vem do nome e da descrição: "Dublado", "iTA-ENG", "
 
 Para achar dublagem, escolha **áudio: Português (BR)** antes de abrir o filme ou a série. Os indexadores passam a ser consultados também pelo título brasileiro (obtido na Wikidata, ou o que você digitou) e com a palavra "dublado". Um release com o nome brasileiro e sem outra indicação aparece como **provável**.
 
-Nesses casos, o botão **idioma?** confere o próprio arquivo sem baixá-lo inteiro. Primeiro lê as etiquetas das faixas; se elas não dizem, ouve até três trechos de 25 segundos e reconhece a língua falada. **✓** marca o que foi conferido, e o resultado fica guardado para as próximas buscas. Quando vários resultados vêm de servidor direto, um botão confere até 10 de uma vez.
+O idioma aparece como bandeira; passe o mouse para ver o nome e de onde veio a informação. Português sem indicação de país mostra as bandeiras do Brasil e de Portugal.
+
+Os 8 primeiros resultados sem idioma são conferidos sozinhos a cada busca, e o botão **idioma?** confere os demais. A verificação lê o próprio arquivo sem baixá-lo inteiro. Primeiro lê as etiquetas das faixas; se elas não dizem, ouve até três trechos de 25 segundos e reconhece a língua falada. **✓** marca o que foi conferido, e o resultado fica guardado para as próximas buscas.
 
 Durante o download a mesma verificação é automática, e a área 2 avisa se não houver áudio no idioma do filtro, a tempo de cancelar.
 
@@ -99,7 +101,8 @@ O reconhecimento usa o Whisper no seu computador; nenhum áudio sai dele. O `ins
 
 - não diferencia português do Brasil e de Portugal;
 - em música cantada ou com pouca fala, pode não responder. Prefere não responder a chutar;
-- num torrent, conferir gasta de 20 a 40 MB, e seu IP fica visível para os peers, como em um download.
+- em torrents, conferir conecta aos peers mesmo que você não baixe o arquivo; na área 3 dá para limitar a servidores diretos ou desligar;
+- num torrent, conferir gasta de alguns MB, se a faixa informa o idioma, até uns 40 MB, se for preciso ouvir. Seu IP fica visível para os peers, como em um download.
 
 Legendas nos idiomas marcados na área 4 são baixadas junto com o vídeo quando você escolhe o filme ou episódio pela lista de títulos, e salvas ao lado dele com o nome que o Kodi reconhece.
 

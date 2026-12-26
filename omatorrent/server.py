@@ -31,7 +31,7 @@ class App:
         self.cfg = cfg
         self.engine = Engine(cfg, self.auto_subtitles)
         self.direct = Direct(cfg, self.auto_subtitles)
-        self.checking = asyncio.Semaphore(2)
+        self.checking = asyncio.Semaphore(3)
         self.token = secrets.token_hex(16)  # só leitura de /media, para o ffprobe local
 
     # ---------- infraestrutura ----------
@@ -170,24 +170,37 @@ class App:
     # ---------- verificação ----------
     async def check(self, request):
         """Descobre o idioma do áudio de um resultado antes de baixar."""
-        item = self.sources.items.get((await request.json())["id"])
+        job = asyncio.ensure_future(self.identify(await request.json()))
+        try:
+            while not job.done():  # nova busca: o navegador desiste, e não faz sentido seguir baixando
+                if request.transport is None or request.transport.is_closing():
+                    raise EngineError("cancelado")
+                await asyncio.wait([job], timeout=0.5)
+            return web.json_response(job.result())
+        finally:
+            job.cancel()
+
+    async def identify(self, body):
+        item, auto = self.sources.items.get(body["id"]), body.get("auto") is True
         if not item:
             raise EngineError("resultado expirou; refaça a busca")
         if not shutil.which("ffprobe"):
             raise EngineError("instale o ffmpeg para verificar o idioma")
         link, found = item["link"], []
+        # Em lote, a etiqueta basta para poupar banda, a menos que o nome diga outra coisa.
+        trust, limit = auto and not item["guess"], 45 if auto else 120
         async with self.checking:
             url = await self.sources.listen_url(link)
             if url:
                 try:
-                    async with asyncio.timeout(120):
-                        found = await tracks.examine([url], self.cfg.dir / "modelos")
+                    async with asyncio.timeout(limit):
+                        found = await tracks.examine([url], self.cfg.dir / "modelos", trust)
                 except TimeoutError:
                     raise EngineError("o servidor demorou demais para enviar o áudio") from None
             else:
                 source = await self.torrent_source(link)
                 found = await self.engine.check(source, {"file": link.get("file")},
-                                                lambda key: self.local_source(f"/check/{key}"))
+                                                lambda key: self.local_source(f"/check/{key}"), trust, limit)
         if not any(t["type"] == "audio" for t in found):
             raise EngineError("não consegui ler o áudio deste arquivo")
         known = tracks.verdict(found)
@@ -196,7 +209,7 @@ class App:
                               "o arquivo não informa o idioma; rode ./install.sh para ativar o reconhecimento da fala")
         self.sources.verdicts.put(tracks.identity(link), known)
         item |= self.sources.checked(known)
-        return web.json_response({k: item[k] for k in ("audio", "silent", "guess", "multi", "checked")})
+        return {k: item[k] for k in ("audio", "silent", "guess", "multi", "checked")}
 
     async def check_file(self, request):
         t = self.engine.checks.get(request.match_info["key"])
@@ -322,11 +335,11 @@ class App:
                   for i, (url, m, err) in enumerate(await self.sources.addons())]
         c = self.cfg
         return web.json_response({
-            **{k: c[k] for k in ("theme", "audio", "subs", "sub_langs", "archive", "peertube", "eduplay", "podcasts", "down_kib", "up_kib", "ratio",
+            **{k: c[k] for k in ("theme", "audio", "subs", "sub_langs", "archive", "peertube", "eduplay", "auto_check", "podcasts", "down_kib", "up_kib", "ratio",
                                  "public_url", "trackers")},
             "collections": [{"id": k, "name": v[0], "about": v[1]} for k, v in COLLECTIONS.items()] + [
                 {"id": "radios", "name": "Rádios públicas e podcasts", "about": "Episódios recentes de Rádio Senado, Rádio USP, Podcast Unesp e dos que você adicionar"}],
-            "testable": [{"key": k, "name": v} for k, v in self.sources.testable()], "listen": tracks.can_listen(),
+            "testable": [{"key": k, "name": v} for k, v in self.sources.testable()], "listen": tracks.can_listen(), "probe": bool(shutil.which("ffprobe")),
             "addons": addons, "languages": lang.NAMES,
             "torznab": [{"n": i, "name": t["name"], "keyless": not t["key"], "host": urlsplit(t["url"]).netloc} for i, t in enumerate(c["torznab"])],
             "kodi": {"url": c["kodi"]["url"], "user": c["kodi"]["user"], "has_password": bool(c["kodi"]["password"])},
@@ -345,6 +358,8 @@ class App:
         for k in ("archive", "peertube", "eduplay"):
             if k in b:
                 new[k] = bool(b[k])
+        if b.get("auto_check") in ("all", "direct", "off"):
+            new["auto_check"] = b["auto_check"]
         for k in ("down_kib", "up_kib"):
             if k in b:
                 new[k] = min(max(0, int(b[k])), 2_000_000)

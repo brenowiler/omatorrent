@@ -27,6 +27,7 @@ DEFAULTS = {
     "archive": True,
     "peertube": True,
     "eduplay": True,
+    "auto_check": "all",  # idioma dos resultados: all, direct (sem torrents) ou off
     "podcasts": FEEDS,  # endereços RSS
     "addons": [
         "https://v3-cinemeta.strem.io/manifest.json",

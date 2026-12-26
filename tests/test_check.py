@@ -1,6 +1,7 @@
 """Verificação de idioma antes de baixar: lê só um pedaço, por peer ou por servidor, e não deixa rastro."""
 import asyncio
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
@@ -15,6 +16,13 @@ from omatorrent.config import Config
 from omatorrent.server import App
 
 
+def free_port():
+    """A sessão do teste anterior pode ainda ocupar a porta dela."""
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "precisa do ffmpeg")
 class Check(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
@@ -23,7 +31,7 @@ class Check(unittest.IsolatedAsyncioTestCase):
         (base / "seed").mkdir()
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=300:r=48000", "-ac", "2", "-c:a", "pcm_s16le",
                         "-metadata:s:a:0", "language=por", str(base / "seed/v.mkv")], check=True)
-        cfg = Config({"OMAT_CONFIG_DIR": str(base / "cfg"), "OMAT_DOWNLOADS": str(base / "dl"), "OMAT_BT_PORT": "16883"})
+        cfg = Config({"OMAT_CONFIG_DIR": str(base / "cfg"), "OMAT_DOWNLOADS": str(base / "dl"), "OMAT_BT_PORT": str(free_port())})
         cfg.update(addons=[], trackers=[], torznab=[], podcasts=[], archive=False, peertube=False, eduplay=False)
         self.app = App(cfg)
         self.client = TestClient(TestServer(self.app.build()))
@@ -69,17 +77,17 @@ class Check(unittest.IsolatedAsyncioTestCase):
         await asyncio.wait_for(self.check(self.torrent(f"http://127.0.0.1:{self.web.port}/v.mkv")), 40)
 
     async def test_peer(self):
-        source = self.torrent()
-        seed = lt.session({"listen_interfaces": "127.0.0.1:16884", "enable_dht": False, "enable_lsd": False})
+        source, port = self.torrent(), free_port()
+        seed = lt.session({"listen_interfaces": f"127.0.0.1:{port}", "enable_dht": False, "enable_lsd": False})
         p = lt.load_torrent_buffer(source)
         p.save_path = str(self.base / "seed")
         handle = seed.add_torrent(p)
         while not handle.status().is_seeding:
             await asyncio.sleep(0.05)
-        await asyncio.wait_for(self.check(source, 16884), 40)
+        await asyncio.wait_for(self.check(source, port), 40)
         # Depois de verificado, dá para baixar normalmente.
         t = self.app.engine.add(source, {"kind": "movie"})
-        t.handle.connect_peer(("127.0.0.1", 16884))
+        t.handle.connect_peer(("127.0.0.1", port))
         while not t.handle.status().is_finished:
             await asyncio.sleep(0.1)
 
@@ -95,12 +103,26 @@ class Check(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((again["audio"], again["checked"]), (["pt"], True))
         self.assertNotIn("127.0.0.1", (self.base / "cfg/idiomas.json").read_text())
 
+    async def test_new_search_cancels_the_check(self):
+        self.app.cfg.password = ""
+        item = self.app.sources.release("Algo", "x", {"hash": "b" * 40, "trackers": [], "file": None})  # sem peers
+        job = asyncio.ensure_future(self.client.post("/api/check", json={"id": item["id"], "auto": True}))
+        while not self.app.engine.checks:
+            await asyncio.sleep(0.05)
+        job.cancel()
+        for _ in range(60):
+            if not self.app.engine.checks:
+                break
+            await asyncio.sleep(0.05)
+        self.assertEqual(self.app.engine.checks, {})
+
 
 class Verdict(unittest.TestCase):
     def test_only_uncertain_tracks_are_heard(self):
         track = lambda code, **kw: {"type": "audio", "lang": code, **kw}  # noqa: E731
         self.assertEqual(tracks.unsure([track("pt")]), [])
         self.assertEqual(tracks.unsure([track("en")]), [0])  # etiqueta padrão de muitos programas
+        self.assertEqual(tracks.unsure([track("en")], trust=True), [])
         self.assertEqual(tracks.unsure([track("en"), track("")]), [1])
         self.assertEqual(tracks.unsure([track("en", heard=True)]), [])
 

@@ -556,7 +556,7 @@ class Engine:
         return True
 
     # ---------- verificação antes de baixar ----------
-    async def check(self, source, meta, address):
+    async def check(self, source, meta, address, trust=False, limit=120):
         """Baixa só o necessário para saber o idioma e apaga em seguida. `address`: chave -> origem do ffprobe."""
         p = self.parse(source)
         key = str(p.info_hashes.get_best())
@@ -574,7 +574,7 @@ class Engine:
         self.checks[key] = t
         t.ahead = 3 << 20
         try:
-            async with asyncio.timeout(120):
+            async with asyncio.timeout(limit):
                 while not t.info:
                     await asyncio.sleep(0.2)
                 fs = t.info.files()
@@ -586,7 +586,7 @@ class Engine:
                 main = max(media, key=lambda i: files[i][1])
                 t.handle.prioritize_files([0] * len(files))
                 t.main = main, t.root / files[main][0], files[main][1]
-                return await tracks.examine(address(key), self.cfg.dir / "modelos")
+                return await tracks.examine(address(key), self.cfg.dir / "modelos", trust)
         except TimeoutError:
             raise EngineError("os peers não enviaram o trecho a tempo") from None
         finally:

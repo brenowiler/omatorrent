@@ -61,29 +61,29 @@ async def read(source, timeout=120):
         return found, 0
 
 
-def unsure(tracks):
+def unsure(tracks, trust=False):
     """Posições (entre as faixas de áudio) que valem a pena ouvir."""
     audio = [t for t in tracks if t["type"] == "audio"]
     # Muitos programas etiquetam qualquer arquivo de faixa única como inglês.
-    alone = len(audio) == 1 and audio[0]["lang"] == "en"
+    alone = not trust and len(audio) == 1 and audio[0]["lang"] == "en"
     return [i for i, t in enumerate(audio) if not t.get("heard") and (alone or not t["lang"])][:4]
 
 
-async def examine(source, models):
-    """Lê e, se preciso, ouve um arquivo remoto baixando pouco. -> faixas"""
+async def examine(source, models, trust=False):
+    """Lê e, se preciso, ouve um arquivo remoto baixando pouco. `trust`: aceita toda etiqueta. -> faixas"""
     found, duration = await read(source, 20)
     starts = None
     if not found:  # MP4 fragmentado, sem índice: o ffprobe o percorreria inteiro
         source, starts = ["-seekable", "0", *source], EARLY
         found, duration = await read(source, 30)
     if found:
-        await listen(source, found, duration, models, starts)
+        await listen(source, found, duration, models, starts, trust)
     return found
 
 
-async def listen(source, tracks, duration, models, starts=None):
+async def listen(source, tracks, duration, models, starts=None, trust=False):
     """Preenche o idioma das faixas incertas. -> True se todas ficaram resolvidas."""
-    todo = unsure(tracks)
+    todo = unsure(tracks, trust)
     if not todo:
         return True
     if not can_listen():

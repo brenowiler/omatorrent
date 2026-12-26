@@ -12,13 +12,13 @@ function el(tag, props = {}, ...kids) {
     else if (k in n && k !== 'list') n[k] = v;
     else n.setAttribute(k, v);
   }
-  n.append(...kids.flat().filter(k => k != null && k !== false));
+  n.append(...kids.flat(Infinity).filter(k => k != null && k !== false));
   return n;
 }
 const put = (sel, ...kids) => $(sel).replaceChildren(...kids.flat().filter(Boolean));
 
-async function api(path, body) {
-  const r = await fetch('/api/' + path, body === undefined ? {} : {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+async function api(path, body, signal) {
+  const r = await fetch('/api/' + path, body === undefined ? {} : {signal, method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
   const d = await r.json().catch(() => ({error: `HTTP ${r.status}`}));
   if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
   return d;
@@ -39,6 +39,15 @@ function size(n) {
   return (n / 1024 ** i).toFixed(i > 2 ? 1 : 0).replace('.', ',') + ' ' + u[i];
 }
 const langName = c => S.cfg.languages[c] || c;
+const COUNTRY = {'pt-BR': 'BR', pt: 'BR PT', en: 'US', es: 'ES', fr: 'FR', it: 'IT', de: 'DE', ja: 'JP', ko: 'KR', zh: 'CN', ru: 'RU', uk: 'UA', pl: 'PL', nl: 'NL', sv: 'SE', tr: 'TR',
+  ar: 'SA', he: 'IL', hi: 'IN', ro: 'RO', cs: 'CZ', sk: 'SK', hu: 'HU', el: 'GR', da: 'DK', fi: 'FI', no: 'NO', bg: 'BG', hr: 'HR', sr: 'RS', sl: 'SI', fa: 'IR', id: 'ID', ms: 'MY', th: 'TH', vi: 'VN', ta: 'IN', te: 'IN', ml: 'IN', bn: 'BD'};
+// Bandeira com o nome do idioma ao passar o mouse. Sem país correspondente, mostra a sigla.
+function flag(code, note = '') {
+  const name = (code === 'pt' ? 'Português (do Brasil ou de Portugal)' : langName(code)) + note;
+  const art = (COUNTRY[code] || '').split(' ').filter(Boolean).map(c => String.fromCodePoint(...[...c].map(x => x.charCodeAt(0) + 127397))).join('');
+  return el('span', {class: 'flag', role: 'img', title: name, 'aria-label': name}, art || code.toUpperCase());
+}
+const flags = (codes, note) => [...new Set(codes)].map(c => flag(c, note));
 const poster = url => /^https?:/.test(url) ? url : '';
 
 // ---------- busca ----------
@@ -51,6 +60,7 @@ const SORTS = {
 };
 const count = n => new Intl.NumberFormat('pt-BR', {notation: 'compact'}).format(n);
 function visible(items) {
+  if (items.kept) return items.kept;  // conferindo idiomas: a lista não pode pular sob o mouse
   const a = $('#f-audio').value, s = $('#f-subs').value, loose = $('#f-unknown').checked;
   const pass = (list, want, multi) => !want || same(list, want) || (loose && (!list.length || multi));
   // Legendas externas (addons) cobrem qualquer release do título escolhido.
@@ -64,15 +74,25 @@ function visible(items) {
 // O nome não diz o idioma: dá para ler o próprio arquivo, e ouvir a fala se for preciso.
 const unknown = r => !r.checked && (!r.audio.length || r.guess);
 const redraw = () => { keepFocus('#results', renderResults); keepFocus('#detail', renderDetail); };
-async function check(r) {
+const keepOrder = () => { for (const l of [S.found?.releases, S.streams?.releases]) if (l && !l.kept) l.kept = visible(l); };
+const freeOrder = () => { for (const l of [S.found?.releases, S.streams?.releases]) if (l) l.kept = null; };
+async function check(r, signal) {
   if (r.checking) return;
+  keepOrder();
   r.checking = true; r.failed = ''; redraw();
-  try { Object.assign(r, await api('check', {id: r.id})); } catch (e) { r.failed = e.message; }
+  try { Object.assign(r, await api('check', {id: r.id, auto: !!signal}, signal)); } catch (e) { if (!signal?.aborted) r.failed = e.message; }
   r.checking = false; redraw();
 }
-async function checkMany(items) {
+async function checkMany(items, signal) {
   const queue = [...items];
-  await Promise.all([1, 2].map(async () => { while (queue.length) await check(queue.shift()); }));
+  await Promise.all([1, 2, 3].map(async () => { while (queue.length && !signal?.aborted) await check(queue.shift(), signal); }));
+}
+const hosted = r => r.webseed || r.hosted || r.direct;
+const toCheck = items => visible(items).filter(r => unknown(r) && !r.failed && (hosted(r) || (S.cfg.auto_check === 'all' && r.seeds))).slice(0, 8);
+// Uma lista nova encerra a conferência da anterior.
+function stopChecks() { S.checks?.abort(); S.checks = new AbortController(); }
+function autoCheck(items) {
+  if (S.cfg.auto_check !== 'off' && S.cfg.probe) checkMany(toCheck(items), S.checks.signal);
 }
 function releaseRow(r) {
   const row = releaseButton(r);
@@ -80,21 +100,21 @@ function releaseRow(r) {
     el('button', {disabled: !!r.checking, title: 'Descobre o idioma do áudio sem baixar tudo', onclick: () => check(r)}, r.checking ? 'ouvindo…' : 'idioma?'));
 }
 function releaseButton(r) {
-  return el('button', {class: 'row', onclick: run(() => r.direct ? play({id: r.id}) : download(r))},
+  const want = $('#f-audio').value, off = r.checked && want && !same(r.audio, want);
+  return el('button', {class: 'row' + (off ? ' off' : ''), onclick: run(() => r.direct ? play({id: r.id}) : download(r))},
     el('span', {class: 't'}, r.name),
     el('span', {class: 'm'},
       el('span', {}, r.source), r.quality && el('span', {}, r.quality), r.size ? el('span', {}, size(r.size)) : null,
       r.seeds != null && el('span', {class: r.seeds ? 'ok' : 'bad'}, `${r.seeds} seeds`), (r.webseed || r.hosted) && el('span', {class: 'ok'}, 'servidor direto'),
       r.votes ? el('span', {class: 'warn'}, `★ ${r.rating.toFixed(1).replace('.', ',')} (${r.votes})`) : null, r.popularity ? el('span', {}, `${count(r.popularity)} ${r.source === 'Internet Archive' ? 'downloads' : 'visualizações'}`) : null,
-      el('span', {class: r.audio.length ? 'tag' : ''}, 'áudio ' + (r.audio.map(langName).join(', ') || (r.silent ? 'sem fala' : r.multi ? 'multi' : '?')) + (r.guess ? ' (provável)' : r.checked && !r.silent ? ' ✓' : '')),
-      r.subs.length ? el('span', {class: 'tag sub'}, 'leg. ' + r.subs.map(langName).join(', ')) : null,
-      r.failed && el('span', {class: 'warn'}, r.failed), r.direct && el('span', {class: 'warn'}, 'link direto: toca no Kodi')));
+      el('span', {class: r.audio.length ? 'tag' : '', title: r.failed || ''}, 'áudio ', r.audio.length ? flags(r.audio, r.guess ? ': provável, pelo nome' : r.checked ? ': conferido no arquivo' : ': informado pela fonte') : r.checking ? 'identificando…' : r.silent ? 'sem fala' : r.failed ? 'não identificado' : r.multi ? 'multi' : '?', r.guess ? ' ?' : r.checked && !r.silent ? ' ✓' : ''),
+      r.subs.length ? el('span', {class: 'tag sub'}, 'leg. ', flags(r.subs)) : null,
+      r.direct && el('span', {class: 'warn'}, 'link direto: toca no Kodi')));
 }
 function releaseList(items, empty) {
   const shown = visible(items), hidden = items.length - shown.length;
-  // Em lote só o que vem de servidor: torrents envolveriam os peers de cada um.
-  const open = shown.filter(r => unknown(r) && !r.failed && (r.webseed || r.hosted)).slice(0, 10), busy = items.some(r => r.checking);
-  return [open.length > 1 || busy ? el('div', {class: 'acts'}, el('button', {disabled: busy, onclick: () => checkMany(open)}, busy ? 'identificando idiomas…' : `identificar o idioma de ${open.length} resultados`)) : null,
+  const open = toCheck(items), busy = items.some(r => r.checking);
+  return [open.length > 1 || busy ? el('div', {class: 'acts'}, el('button', {disabled: busy, onclick: () => checkMany(open, S.checks.signal)}, busy ? 'identificando idiomas…' : `identificar o idioma de ${open.length} resultados`)) : null,
     ...shown.slice(0, 200).map(releaseRow),
     !shown.length && el('p', {class: 'dim'}, empty),
     hidden ? el('p', {class: 'dim'}, `${hidden} fora do filtro de idioma.`) : null];
@@ -119,13 +139,14 @@ function renderResults() {
 
 const load = async (path, extra = {}) => {
   const ticket = ++S.ticket;
+  stopChecks();
   Object.assign(S, {busy: true, title: null, meta: null, streams: null, subs: null, episode: null});
   renderResults(); renderDetail();
   try {
     const found = await api(path);
     if (ticket === S.ticket) S.found = {...found, ...extra};
   } finally {
-    if (ticket === S.ticket) { S.busy = false; renderResults(); }
+    if (ticket === S.ticket) { S.busy = false; renderResults(); if (S.found) autoCheck(S.found.releases); }
   }
 };
 const browse = run(c => load('collection/' + c.id, {collection: c.name}));
@@ -142,6 +163,7 @@ const search = run(async () => {
 });
 
 async function openTitle(t) {
+  stopChecks();
   Object.assign(S, {title: t, meta: null, streams: null, subs: null, episode: null});
   renderResults(); renderDetail();
   $('#w-detail').scrollIntoView({block: innerWidth > 900 ? 'nearest' : 'start'});
@@ -153,6 +175,7 @@ async function openTitle(t) {
 }
 async function loadStreams(id, ep) {
   const t = S.title;
+  stopChecks();
   Object.assign(S, {episode: ep || null, streams: 'busy', subs: null});
   renderDetail();
   const at = {type: t.type, id};
@@ -162,6 +185,7 @@ async function loadStreams(id, ep) {
   if (S.title !== t || S.episode !== (ep || null)) return;
   S.streams = streams; S.subs = subs.subs;
   renderDetail();
+  autoCheck(streams.releases);
 }
 
 function renderDetail() {
@@ -218,7 +242,7 @@ function torrentRow(t, mini) {
     el('div', {class: 'meter' + (t.progress >= 1 ? ' done' : '')}, el('i', {style: `width:${(t.progress * 100).toFixed(1)}%`})),
     el('span', {class: 'm'}, el('span', {class: COLORS[t.state] || ''}, t.state), el('span', {}, `${Math.floor(t.progress * 100)}%`),
       t.size ? el('span', {}, size(t.size)) : null, t.down ? el('span', {}, `↓ ${size(t.down)}/s`) : null, t.up ? el('span', {}, `↑ ${size(t.up)}/s`) : null,
-      !mini && !t.http && el('span', {}, `${t.peers} peers`), !mini && t.tracks.some(x => x.type === 'audio' && x.lang) ? el('span', {class: 'tag'}, 'áudio ' + [...new Set(t.tracks.filter(x => x.type === 'audio' && x.lang).map(x => langName(x.lang)))].join(', ')) : null, !mini && t.subs.length ? el('span', {class: 'tag sub'}, 'leg. ' + t.subs.map(s => langName(s.lang)).join(', ')) : null));
+      !mini && !t.http && el('span', {}, `${t.peers} peers`), !mini && t.tracks.some(x => x.type === 'audio' && x.lang) ? el('span', {class: 'tag'}, 'áudio ', flags(t.tracks.filter(x => x.type === 'audio' && x.lang).map(x => x.lang))) : null, !mini && t.subs.length ? el('span', {class: 'tag sub'}, 'leg. ', flags(t.subs.map(s => s.lang))) : null));
 }
 function keepFocus(sel, draw) {
   const had = document.activeElement?.closest(sel) && document.activeElement;
@@ -243,14 +267,18 @@ function missing(t) {
 }
 function torrentDetail(t) {
   const act = (name, body = {}) => run(async () => { await api(`torrents/${t.key}/${name}`, body); await refresh(); });
-  const tracks = kind => [...new Set(t.tracks.filter(x => x.type === kind).map(x => x.lang ? langName(x.lang) + (x.heard ? ' (reconhecido pela fala)' : '') : x.silent ? 'sem fala' : 'idioma não identificado'))].join(', ');
+  const tracks = kind => {
+    const of = t.tracks.filter(x => x.type === kind), named = of.filter(x => x.lang);
+    const rest = new Set(of.filter(x => !x.lang).map(x => x.silent ? 'sem fala' : 'idioma não identificado'));
+    return !of.length ? 'não há' : [flags(named.map(x => x.lang), named.some(x => x.heard) ? ': reconhecido pela fala' : ''), ' ', [...rest].join(', ')];
+  };
   return [el('h2', {}, t.title || t.name), t.error && el('p', {class: 'bad'}, t.error),
     el('div', {class: 'acts'},
       el('button', {class: 'main', onclick: run(() => play({key: t.key}))}, 'reproduzir no Kodi'),
       t.state === 'pausado' || t.state === 'erro' ? el('button', {onclick: act('resume')}, 'retomar') : t.state !== 'concluído' && el('button', {onclick: act('pause')}, 'pausar'),
       el('button', {class: 'bad', onclick: () => removeMenu(t)}, 'remover')),
     t.probing && !t.tracks.some(x => x.lang) ? el('p', {class: 'dim'}, 'identificando o idioma do arquivo…') : null, missing(t),
-    t.tracks.length ? [el('h3', {}, 'faixas no arquivo'), el('p', {}, `áudio: ${tracks('audio') || 'nenhum'}`, el('br'), `legendas embutidas: ${tracks('subtitle') || 'nenhuma'}`)] : null,
+    t.tracks.length ? [el('h3', {}, 'faixas no arquivo'), el('p', {}, 'áudio: ', tracks('audio'), el('br'), 'legendas embutidas: ', tracks('subtitle'))] : null,
     t.subs.length ? [el('h3', {}, 'legendas baixadas'), t.subs.map(s => el('p', {}, s.name))] : null,
     el('h3', {}, 'arquivos'), !t.files.length && el('p', {class: 'dim'}, 'buscando metadados nos peers…'),
     t.files.map(f => el('div', {class: 'line'},
@@ -346,6 +374,8 @@ function renderConfig() {
     el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.archive, onchange: run(e => save('settings', {archive: e.target.checked}))}), el('div', {}, 'Internet Archive', el('div', {class: 'dim'}, 'acervo livre e em domínio público, sem configuração'))),
     el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.peertube, onchange: run(e => save('settings', {peertube: e.target.checked}))}), el('div', {}, 'PeerTube', el('div', {class: 'dim'}, 'vídeos independentes, com idioma e legendas informados pelo autor'))),
     el('label', {class: 'line'}, el('input', {type: 'checkbox', checked: c.eduplay, onchange: run(e => save('settings', {eduplay: e.target.checked}))}), el('div', {}, 'EduPlay', el('div', {class: 'dim'}, 'vídeos de universidades brasileiras que permitem download'))),
+    el('h3', {}, 'identificar o idioma dos resultados'), el('p', {class: 'dim'}, 'Confere os 8 primeiros sem idioma a cada busca. Em torrents, conecta aos peers e baixa um trecho de cada um: seu IP fica visível para eles, mesmo que você não baixe o arquivo.'),
+    el('div', {class: 'acts'}, [['all', 'tudo'], ['direct', 'só servidor direto'], ['off', 'desligado']].map(([k, v]) => el('button', {class: c.auto_check === k ? 'main' : '', onclick: run(() => save('settings', {auto_check: k}))}, v))),
     el('h3', {}, 'podcasts'), el('p', {class: 'dim'}, 'Já vêm Rádio Senado, Rádio USP e Podcast Unesp. Adicione o endereço RSS de qualquer podcast.'),
     form('salvar podcasts', [field('Um por linha', {name: 'podcasts', rows: 7, value: c.podcasts.join('\n')})], d => save('settings', {podcasts: d.podcasts.split('\n')})),
     el('h3', {}, 'trackers de anúncio'), el('p', {class: 'dim'}, 'Somados a links magnet para achar mais peers. Nunca são usados em arquivos .torrent.'),
@@ -436,7 +466,7 @@ document.addEventListener('keydown', e => {
 });
 $('#search').addEventListener('submit', e => { e.preventDefault(); search(); });
 for (const id of ['#f-audio', '#f-subs', '#f-unknown', '#f-sort']) $(id).addEventListener('change', run(async () => {
-  renderResults(); renderDetail();
+  freeOrder(); renderResults(); renderDetail();
   if (id === '#f-audio' || id === '#f-subs') S.cfg = await api('settings', {audio: $('#f-audio').value, subs: $('#f-subs').value});
 }));
 // O idioma também entra na consulta às fontes, então refaz a busca.
