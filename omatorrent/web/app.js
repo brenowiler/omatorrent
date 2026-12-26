@@ -55,6 +55,7 @@ const poster = url => /^https?:/.test(url) ? url : '';
 const same = (list, want) => list.some(l => l === want || (l.startsWith('pt') && want.startsWith('pt')));
 // Média ponderada: uma única nota 5 não passa à frente de vinte notas 4,5.
 const SORTS = {
+  seeds: r => r.seeds ?? -1,
   rating: r => r.votes ? (3 * 3.5 + r.rating * r.votes) / (3 + r.votes) : 0,
   popularity: r => Math.log1p(r.popularity || 0) + Math.log1p((r.seeds || 0) * 50),
 };
@@ -69,9 +70,10 @@ function pick(items) {
   // Legendas externas (addons) cobrem qualquer release do título escolhido.
   const external = s && S.subs && same(S.subs.map(x => x.lang), s);
   const score = r => (a && same(r.audio, a) ? 2 : 0) + (s && same(r.subs, s) ? 1 : 0);
+  // Sem seeds para comparar (servidor direto, links), vale a relevância.
   const order = SORTS[$('#f-sort').value] || score;
   return items.filter(r => pass(r.audio, a, r.multi) && (external || pass(r.subs, s, r.multi)))
-    .map((r, i) => [order(r), i, r]).sort((x, y) => y[0] - x[0] || x[1] - y[1]).map(x => x[2]);
+    .map((r, i) => [order(r), i, r]).sort((x, y) => y[0] - x[0] || score(y[2]) - score(x[2]) || x[1] - y[1]).map(x => x[2]);
 }
 
 // O nome não diz o idioma: dá para ler o próprio arquivo, e ouvir a fala se for preciso.
@@ -150,6 +152,38 @@ function renderResults() {
       el('span', {}, t.name, el('small', {}, `${t.year} ${t.type === 'series' ? 'série' : 'filme'}`))))) : null,
     S.found.collection && el('button', {onclick: () => { S.found = null; renderResults(); }}, '← acervos'),
     el('h3', {}, S.found.collection || 'resultados'), releaseList(releases, 'Nada encontrado com estes filtros.'));
+}
+
+// Kodi: procura na rede local e já deixa configurado.
+async function testKodi() {
+  S.kodi = {...S.kodi, status: null};
+  const k = await api('kodi/test', {});
+  S.kodi.status = k; toast(`Conectado: ${k.name} ${k.version}`); drawFinder();
+}
+async function useKodi(f) {
+  await save('settings', {kodi: {url: f.url, user: f.locked ? S.cfg.kodi.user || 'kodi' : '', password: ''}});
+  if (f.locked && !S.cfg.kodi.has_password) { toast('Falta só a senha do Kodi.'); $('#kodi input[name=password]')?.focus(); } else await testKodi();
+}
+const findKodi = run(async () => {
+  if (S.kodi?.busy) return;
+  S.kodi = {busy: true}; drawFinder();
+  try { S.kodi = await api('kodi/find', {}); } catch (e) { S.kodi = {found: [], error: e.message}; }
+  drawFinder();
+  const ready = (S.kodi.found || []).filter(f => f.url);
+  if (!S.cfg.kodi.url && ready.length === 1) await useKodi(ready[0]);
+});
+const drawFinder = () => put('#kodi-find', kodiFinder().flat());
+function kodiFinder() {
+  const k = S.kodi || {}, s = k.status, c = S.cfg;
+  return [el('h3', {}, 'kodi na sua rede'),
+    c.kodi.url && el('p', {}, 'Em uso: ', el('code', {}, c.kodi.url)),
+    s && el('p', {class: 'ok'}, `Conectado: ${s.name} ${s.version}.`),
+    s && (s.reach ? el('p', {class: 'ok'}, 'O Kodi consegue abrir a sua pasta de downloads.') : el('p', {class: 'warn'}, '! O Kodi não conseguiu abrir a pasta de downloads. Se este computador tem firewall, libere a porta: ', el('code', {}, s.firewall))),
+    k.error && el('p', {class: 'warn'}, '! ' + k.error),
+    k.found && !k.found.length && !k.error && el('p', {class: 'warn'}, `Nenhum Kodi respondeu em ${k.network}. No Kodi, ative Ajustes, Serviços, Controle, Permitir controle remoto via HTTP, e procure de novo.`),
+    (k.found || []).map(f => el('div', {class: 'line'}, el('div', {}, f.name, el('div', {class: 'dim'}, f.url ? f.url + (f.locked ? ' (pede senha)' : '') : `${f.host}: ative Permitir controle remoto via HTTP neste Kodi`)),
+      f.url && f.url !== c.kodi.url ? el('button', {onclick: run(() => useKodi(f))}, 'usar este') : null)),
+    el('div', {class: 'acts'}, el('button', {disabled: !!k.busy, onclick: findKodi}, k.busy ? 'procurando…' : 'procurar na rede'))];
 }
 
 const load = async (path, extra = {}) => {
@@ -400,12 +434,13 @@ function renderConfig() {
     el('div', {class: 'acts'}, [['best', 'os melhores'], ['all', 'todos'], ['off', 'desligada']].map(([k, v]) => el('button', {class: c.tracker_list === k ? 'main' : '', onclick: run(() => save('settings', {tracker_list: k}))}, v))),
     form('salvar trackers', [field('Seus trackers, um por linha', {name: 'trackers', rows: 7, value: c.trackers.join('\n')})], d => save('settings', {trackers: d.trackers.split('\n')})));
   renderTests();
-  put('#kodi', el('h3', {}, 'ver os arquivos no Kodi'), el('p', {}, 'Em Vídeos, Arquivos, Adicionar vídeos, digite este endereço:'), el('p', {}, el('code', {}, c.media_url)),
+  put('#kodi', el('div', {id: 'kodi-find'}, kodiFinder()), el('h3', {}, 'ver os arquivos no Kodi'), el('p', {}, 'Em Vídeos, Arquivos, Adicionar vídeos, digite este endereço:'), el('p', {}, el('code', {}, c.media_url)),
     el('p', {class: 'dim'}, c.protected ? `Usuário ${c.auth_user} e a senha definida em OMAT_PASSWORD.` : 'Sem senha: qualquer aparelho da rede acessa. Defina OMAT_PASSWORD para proteger.'),
     el('h3', {}, 'controlar o Kodi daqui'), el('p', {class: 'dim'}, 'No Kodi, ative Ajustes, Serviços, Controle, Permitir controle remoto via HTTP.'),
     form('salvar e testar', [field('Endereço do Kodi', {name: 'url', value: c.kodi.url, placeholder: '192.168.0.20:8080'}), field('Usuário', {name: 'user', value: c.kodi.user, placeholder: 'kodi', autocomplete: 'off'}), field('Senha', {name: 'password', type: 'password', autocomplete: 'new-password', placeholder: c.kodi.has_password ? 'salva; deixe vazio para manter' : ''})],
-      async d => { await save('settings', {kodi: d}); if (d.url) { const k = await api('kodi/test', {}); toast(`Conectado: ${k.name} ${k.version}`); } }),
-    el('div', {class: 'acts'}, el('button', {onclick: run(async () => { await api('kodi/scan', {}); toast('O Kodi está atualizando a biblioteca.'); })}, 'atualizar biblioteca')),
+      async d => { await save('settings', {kodi: d}); if (d.url) await testKodi(); }),
+    el('div', {class: 'acts'}, el('button', {onclick: run(async () => { await api('kodi/scan', {}); toast('O Kodi está atualizando a biblioteca.'); })}, 'atualizar biblioteca'),
+      c.kodi.url && el('button', {onclick: run(async () => { const r = await api('kodi/shortcut', {}); toast(r.added ? 'Atalho criado nos Favoritos do Kodi.' : 'O atalho já estava nos Favoritos do Kodi.'); })}, 'criar atalho no Kodi')),
     el('h3', {}, 'endereço público'), form('salvar endereço', [field('Só se o Kodi não alcança o endereço acima (Docker, proxy, Tailscale)', {name: 'public_url', value: c.public_url, placeholder: 'http://192.168.0.10:8787'})], d => save('settings', d)));
   put('#settings', installPanel(), el('h3', {}, 'tema'), el('div', {class: 'acts'}, THEMES.map(t => el('button', {class: t === c.theme ? 'main' : '', onclick: run(() => save('settings', {theme: t}, t))}, t))),
     el('h3', {}, 'legendas automáticas'), el('p', {class: 'dim'}, 'Baixadas junto com filmes e séries escolhidos pela lista de títulos.'),
@@ -421,6 +456,7 @@ function go(n) {
   S.space = n;
   document.querySelectorAll('.space').forEach((s, i) => s.classList.toggle('on', i + 1 === n));
   document.querySelectorAll('#spaces button').forEach((b, i) => { b.classList.toggle('on', i + 1 === n); b.ariaCurrent = i + 1 === n ? 'page' : null; });
+  if (n === 4 && S.cfg && !S.cfg.kodi.url && !S.kodi) findKodi();
   $('#hints').textContent = [HINTS[n], '1–4 áreas', 'Ctrl+K menu'].filter(Boolean).join('  ·  ');
 }
 let menuItems = [];

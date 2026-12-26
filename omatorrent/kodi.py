@@ -1,6 +1,8 @@
 """Kodi: pasta HTTP navegável (fonte de mídia) e controle por JSON-RPC."""
+import asyncio
 import html
 import ipaddress
+import json
 import os
 import socket
 import time
@@ -92,3 +94,99 @@ async def rpc(cfg, http, method, params=None):
     if "error" in data:
         raise RuntimeError("Kodi: " + str(data["error"].get("message")))
     return data.get("result")
+
+
+# ---------- descoberta ----------
+HTTP_PORTS = (8080, 8081, 80)
+TCP_PORT = 9090  # JSON-RPC sem HTTP; revela um Kodi com o controle por HTTP desligado
+PING = {"jsonrpc": "2.0", "id": 1, "method": "JSONRPC.Ping"}
+
+
+def home_network(ip):
+    """A faixa /24 deste computador, só em redes privadas."""
+    addr = ipaddress.ip_address(ip)
+    if addr.is_loopback or not any(addr in ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")):
+        raise RuntimeError("este computador não está em uma rede doméstica; informe o endereço do Kodi abaixo")
+    return ipaddress.ip_network(f"{ip}/24", strict=False)
+
+
+async def is_open(host, port):
+    try:
+        _, writer = await asyncio.wait_for(asyncio.open_connection(host, port), 0.8)
+        writer.close()
+        return True
+    except (OSError, TimeoutError):
+        return False
+
+
+async def identify(http, host, port):
+    """O que atende nesta porta é um Kodi? Não tenta senha nenhuma."""
+    url = f"http://{host}:{port}"
+    try:
+        async with http.post(url + "/jsonrpc", json=PING, allow_redirects=False) as r:
+            if r.status == 401 and any(x in r.headers.get("WWW-Authenticate", "").lower() for x in ("xbmc", "kodi")):
+                return {"host": host, "url": url, "name": "Kodi", "locked": True}
+            if r.status != 200 or json.loads(await r.content.read(4096)).get("result") != "pong":
+                return None
+        ask = {**PING, "method": "XBMC.GetInfoLabels", "params": {"labels": ["System.FriendlyName"]}}
+        async with http.post(url + "/jsonrpc", json=ask) as r:
+            name = (json.loads(await r.content.read(4096)).get("result") or {}).get("System.FriendlyName")
+        return {"host": host, "url": url, "name": str(name or "Kodi")[:80], "locked": False}
+    except (aiohttp.ClientError, TimeoutError, OSError, ValueError, AttributeError):
+        return None
+
+
+async def raw_ping(host, port):
+    writer = None
+    try:
+        async with asyncio.timeout(3):
+            reader, writer = await asyncio.open_connection(host, port)
+            writer.write(json.dumps(PING).encode())
+            return b"pong" in await reader.read(4096)
+    except (OSError, TimeoutError):
+        return False
+    finally:
+        if writer:
+            writer.close()
+
+
+async def find(hosts, http_ports=HTTP_PORTS, tcp_port=TCP_PORT):
+    """Procura Kodis nos endereços dados. -> [{"host", "url", "name", "locked"}]"""
+    limit = asyncio.Semaphore(256)
+
+    async def probe(host, port):
+        async with limit:
+            return (host, port) if await is_open(host, port) else None
+    ports = (*http_ports, tcp_port)
+    opened = [x for x in await asyncio.gather(*(probe(h, p) for h in hosts for p in ports)) if x]
+    # Sem proxy: é tudo na rede local.
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=4)) as http:
+        by_http = await asyncio.gather(*(identify(http, h, p) for h, p in opened if p != tcp_port))
+    out = {}
+    for f in by_http:
+        if f:
+            out.setdefault(f["host"], f)
+    rest = [h for h, p in opened if p == tcp_port and h not in out]
+    for host, ok in zip(rest, await asyncio.gather(*(raw_ping(h, tcp_port) for h in rest))):
+        if ok:
+            out[host] = {"host": host, "url": "", "name": "Kodi", "locked": False}
+    return list(out.values())
+
+
+async def reaches(cfg, http):
+    """O Kodi consegue listar a pasta de downloads?"""
+    try:
+        await rpc(cfg, http, "Files.GetDirectory", {"directory": base_url(cfg, True) + "/media/", "media": "files"})
+        return True
+    except RuntimeError:
+        return False
+
+
+async def shortcut(cfg, http):
+    """Atalho nos Favoritos. AddFavourite apaga se já existir, então confere antes."""
+    url = base_url(cfg, True) + "/media/"
+    have = await rpc(cfg, http, "Favourites.GetFavourites", {"properties": ["window", "windowparameter"]})
+    if any(url in str(f.get("windowparameter")) for f in have.get("favourites") or []):
+        return False
+    await rpc(cfg, http, "Favourites.AddFavourite", {"title": "omatorrent", "type": "window", "window": "videos", "windowparameter": url})
+    return True

@@ -103,7 +103,7 @@ class Sources:
         head = fold(re.sub(r"[\W_]+", " ", re.sub(r"^\W*\[[^\]]*\]", "", name))).strip() + " "
         used = max((t for t in names if head.startswith(fold(re.sub(r"[\W_]+", " ", t)).strip() + " ")), key=len, default="")
         found = lang.detect(text or name, used or (names[0] if names else ""))
-        if used and used != names[0] and not (found["audio"] or found["subs"] or audio or subs):
+        if used and used != names[0] and not (found["audio"] or (found["subs"] and not found["mixed"]) or audio or subs):
             found.update(audio=["pt-BR"], guess=True)  # nome brasileiro, sem dizer legendado
         if audio and found["guess"]:
             found.update(audio=[], guess=False)

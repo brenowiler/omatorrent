@@ -224,14 +224,29 @@ def _sorted(langs):
     return sorted(langs, key=_ORDER.index)
 
 
+def _unmix(rest):
+    """Separa filas longas de bandeiras sem rótulo: addons juntam ali áudio e legendas. -> (texto, idiomas)"""
+    lines, mixed = [], set()
+    for line in rest.split("\n"):
+        found = {_FLAGS[c] for m in _FLAG.finditer(line)
+                 if (c := "".join(chr(ord(x) - 0x1F1E6 + 65) for x in m[0])) in _FLAGS}
+        if len(found) > 4 and not re.search(r"[🔊🎧🗣🎙💬📝🗨]|[aá]udios?\s*:|(?:sub|legenda)s?\s*:", line, re.I):
+            mixed |= found
+            line = _FLAG.sub(" ", line)
+        lines.append(line)
+    return "\n".join(lines), mixed
+
+
 def detect(name, title=""):
-    """-> {"audio", "subs": [...], "multi": bool, "guess": bool}
+    """-> {"audio", "subs": [...], "multi": bool, "guess": bool, "mixed": bool}
 
     `title`: título já conhecido, ignorado na análise. `guess` indica que o português foi
-    deduzido do contexto ("Dual Áudio" num nome em português), não declarado.
+    deduzido do contexto ("Dual Áudio" num nome em português), não declarado. `mixed`: as
+    legendas vieram de uma lista que não separa áudio de legenda.
     """
     text = _EXT.sub("", _SITE.sub(" ", name))
     head, _, rest = text.partition("\n")
+    rest, mixed = _unmix(rest)
     words = re.findall(r"[^\W_]+", title)
     known = 0
     if words:
@@ -247,10 +262,12 @@ def detect(name, title=""):
         r"(?<![^\W_])(?:(?:dublad[oa]|legendad[oa]|dual[ ._-]?[aá]udio)(?:[ ._-]+(?:em[ ._-]+)?(?=(?P<l>[^\W_]+(?:-br)?)))?)", outside, re.I)]
     tokens = _tokens(" | ".join(kept) + " | " + info + "\n" + rest)
     audio, subs, multi = _read(tokens)
+    if mixed:  # quase sempre são as legendas; o áudio, só conferindo
+        subs, multi = subs | mixed, multi or not audio
     guess = multi and not audio and bool(_BRAZIL.search(text))
     if guess:
         audio.add("pt-BR")
-    return {"audio": _sorted(audio), "subs": _sorted(subs), "multi": multi, "guess": guess}
+    return {"audio": _sorted(audio), "subs": _sorted(subs), "multi": multi, "guess": guess, "mixed": bool(mixed)}
 
 
 def from_field(value):

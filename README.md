@@ -44,7 +44,7 @@ sudo ufw allow from 192.168.0.0/16 to any port 8787 proto tcp
 
 A tela inicial traz **acervos brasileiros**: 35 filmes de 1913 a 1950 em domínio público, audiolivros do LibriVox, o Acervo da Música Brasileira e selos com licença Creative Commons. **Rádios públicas e podcasts** lista os episódios recentes.
 
-O filtro **ordem** classifica por avaliação (notas do Internet Archive e curtidas do PeerTube, ponderadas pela quantidade) ou por popularidade. Fontes sem avaliação ficam no fim.
+O filtro **ordem** começa por **mais seeds**; o que não tem seeds (servidores diretos e links) vem depois, por relevância. Também classifica por avaliação (notas do Internet Archive e curtidas do PeerTube, ponderadas pela quantidade) ou por popularidade. Fontes sem avaliação ficam no fim.
 
 Tela Brasil, Spcine Play, Sesc Digital e Itaú Cultural Play são boas opções gratuitas de cinema nacional, mas só funcionam no site ou app delas.
 
@@ -113,6 +113,10 @@ O reconhecimento usa o Whisper no seu computador; nenhum áudio sai dele. O `ins
 Legendas nos idiomas marcados na área 4 são baixadas junto com o vídeo quando você escolhe o filme ou episódio pela lista de títulos, e salvas ao lado dele com o nome que o Kodi reconhece.
 
 ## Kodi
+
+Na primeira vez que você abre a área 4, o app procura o Kodi na rede local (faixa /24 deste computador, portas 8080, 8081, 80 e 9090). Se achar um só, já o configura; se ele tiver senha, falta só digitá-la. Depois confere se o Kodi consegue abrir a pasta de downloads. O botão **criar atalho no Kodi** põe a pasta nos Favoritos dele.
+
+Para fazer à mão:
 
 1. **Navegar:** Vídeos > Arquivos > Adicionar vídeos, com o endereço mostrado na área 4 (`http://IP:8787/media/`). Se houver senha, use `http://kodi:SENHA@IP:8787/media/`.
 2. **Mandar tocar daqui:** no Kodi, ative Ajustes > Serviços > Controle > Permitir controle remoto via HTTP. Depois informe o endereço do Kodi na área 4.

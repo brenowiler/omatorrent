@@ -440,7 +440,16 @@ class App:
         action, b = request.match_info["action"], await request.json()
         if action == "test":
             r = await kodi.rpc(self.cfg, self.http, "Application.GetProperties", {"properties": ["name", "version"]})
-            return web.json_response({"name": r["name"], "version": f"{r['version']['major']}.{r['version']['minor']}"})
+            ip = urlsplit(kodi.base_url(self.cfg)).hostname or ""
+            net = ip.rpartition(".")[0] + ".0/24" if ip.count(".") == 3 else "192.168.0.0/16"
+            return web.json_response({"name": r["name"], "version": f"{r['version']['major']}.{r['version']['minor']}",
+                                      "reach": await kodi.reaches(self.cfg, self.http),
+                                      "firewall": f"sudo ufw allow from {net} to any port {self.cfg.port} proto tcp"})
+        if action == "find":
+            net = kodi.home_network(kodi.local_ip())
+            return web.json_response({"network": str(net), "found": await kodi.find([str(h) for h in net.hosts()])})
+        if action == "shortcut":
+            return web.json_response({"added": await kodi.shortcut(self.cfg, self.http)})
         if action == "scan":
             await kodi.rpc(self.cfg, self.http, "VideoLibrary.Scan")
         elif action == "play":

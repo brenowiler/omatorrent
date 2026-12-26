@@ -60,6 +60,15 @@ class Detect(unittest.TestCase):
                 got = detect(name)
                 self.assertEqual((set(got["audio"]), set(got["subs"])), (set(audio.split()), set(subs.split())))
 
+    def test_long_flag_lists_are_not_audio(self):
+        flags = "🇬🇧 / 🇮🇹 / 🇵🇹 / 🇪🇸 / 🇫🇷 / 🇩🇪"
+        got = detect("Movie.2026.2160p.AMZN.WEB-DL.mkv\n👤 11 💾 11.6 GB\n" + flags)
+        self.assertEqual((got["audio"], got["multi"], "pt" in got["subs"]), ([], True, True))
+        got = detect("Movie.2026.2160p.ITA-ENG.mkv\n" + flags)
+        self.assertEqual((got["audio"], got["multi"]), (["en", "it"], False))
+        self.assertEqual(len(detect("Movie.2026.mkv\n🔊 " + flags)["audio"]), 6)
+        self.assertEqual(detect("Movie.2026.mkv\n🇬🇧 / 🇧🇷")["audio"], ["pt-BR", "en"])
+
     def test_guess_is_flagged(self):
         self.assertTrue(detect("Filme 2023 1080p Dual Áudio 5.1")["guess"])
         self.assertFalse(detect("Filme 2023 1080p Dual Áudio PT-BR EN")["guess"])
