@@ -1,4 +1,5 @@
 import unittest
+from omatorrent import episodes
 from omatorrent.engine import pick_files, safe_name
 from omatorrent.lang import detect, from_field, normalize, track
 from omatorrent.sources import size_from
@@ -91,6 +92,30 @@ class Files(unittest.TestCase):
         self.assertEqual(pick_files(pack, {}), set())
         ia = [("x/a.mp4", 9), ("x/a_512kb.mp4", 4), ("x/a.ogv", 5), ("x/b.mp4", 3), ("x/i.jpg", 1)]
         self.assertEqual(pick_files(ia, {"webseed": True, "kind": "movie"}), {0, 3})
+
+    def test_only_the_episode(self):
+        ia = [("v/s01e01-a.mp4", 9), ("v/s01e01-a.ia.mp4", 9), ("v/s01e01-a.srt", 1), ("v/t/s01e01-a_0001.jpg", 1), ("v/s01e02-b.mp4", 9)]
+        self.assertEqual(pick_files(ia, {"season": 1, "episode": 1, "webseed": True}), {0, 2})
+        self.assertIsNone(pick_files(ia, {"season": 2, "episode": 1, "webseed": True}))  # não baixa a série toda
+        self.assertEqual(pick_files([("filme.mkv", 9), ("leia.txt", 1)], {"season": 1, "episode": 1}), {0})
+
+    def test_episode_names(self):
+        for name, want in [("V.S01E01.1080p", "episode"), ("V 1x01", "episode"), ("V S01E01-720p", "episode"), ("V.T01E01", "episode"),
+                           ("V Temporada 1 Episódio 1", "episode"), ("V S01E01-E03", "pack"), ("V S01-S02 1080p", "pack"),
+                           ("V 1ª Temporada Dublado", "pack"), ("V 1ª a 3ª Temporada", "pack"), ("V Série Completa", "pack"),
+                           ("V S01 1080p 10bit", "pack"), ("V S02 1080p", ""), ("V S01E10", ""), ("V 1920x1080", ""), ("v_visitantes", "")]:
+            with self.subTest(name):
+                self.assertEqual(episodes.match(name, 1, 1), want)
+        for path, want in [("a/Temporada 1/Episódio 01.mkv", True), ("a/Temporada 2/Episódio 01.mkv", False), ("V S01E01E02.mkv", True),
+                           ("S01-S02/V S02/V - S02E01.mkv", False), ("S01-S02/V S02/Episode 1.mkv", False), ("ep01.mkv", True)]:
+            with self.subTest(path):
+                self.assertEqual(episodes.is_file(path, 1, 1), want)
+
+    def test_same_series(self):
+        for name, want in [("v_visitantes", True), ("V.2009.S01E01", True), ("[X] V S01E01", True), ("V for Vendetta", False),
+                           ("V Wars S01E01", False), ("V 1 S A V 1s 1x1", False), ("V (1984) S01E01", False)]:
+            with self.subTest(name):
+                self.assertEqual(episodes.about(name, ["V", "V - Visitantes"], "2009"), want)
 
     def test_misc(self):
         self.assertEqual(safe_name("../a/b: c?"), "a b  c")

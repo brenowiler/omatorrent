@@ -11,10 +11,11 @@ from urllib.parse import quote
 
 import libtorrent as lt
 
-from . import tracks
+from . import episodes, tracks
 from .config import write_private
 
 VIDEO = {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".webm", ".ogv", ".mpg", ".mpeg", ".ts", ".m2ts", ".wmv"}
+SUBS = {".srt", ".ass", ".ssa", ".sub", ".idx", ".vtt"}
 AUDIO = {".mp3", ".flac", ".ogg", ".opus", ".m4a", ".aac", ".wav", ".wma", ".ape"}
 FOLDERS = {"movie": "Filmes", "series": "Series", "audio": "Musica", "video": "Videos", "podcast": "Podcasts"}
 READAHEAD = 16 << 20
@@ -34,28 +35,38 @@ def md5(path):
         return hashlib.file_digest(f, "md5").hexdigest()
 
 
+def best_versions(files, exts):
+    """O Internet Archive guarda o mesmo vídeo em vários formatos: fica o maior de cada. `files`: {índice: (caminho, tamanho)}"""
+    best = {}
+    for i, (p, size) in files.items():
+        path = PurePosixPath(p)
+        if path.suffix.lower() in exts:
+            stem = re.sub(r"(?:_512kb|_vbr|_64kb|\.ia|_hd)$", "", path.stem, flags=re.I)
+            rank = size, -len(path.name)
+            if stem not in best or rank > best[stem][0]:
+                best[stem] = rank, i
+    return {i for _, i in best.values()}
+
+
 def pick_files(files, meta):
-    """Índices a baixar. `files`: [(caminho, tamanho)]. Vazio = todos."""
+    """Índices a baixar. `files`: [(caminho, tamanho)]. Vazio = todos; None = o episódio pedido não está aqui."""
     want = meta.get("file")
     if isinstance(want, int) and 0 <= want < len(files):
         return {want}
     season, episode = meta.get("season"), meta.get("episode")
     if episode:
-        rx = re.compile(rf"(?<![^\W_])(?:s0*{season}[ ._-]*e0*{episode}|{season}x0*{episode})(?!\d)", re.I)
-        hits = {i for i, (p, _) in enumerate(files) if rx.search(PurePosixPath(p).name)}
-        if hits:
-            return hits
+        hits = {i: f for i, f in enumerate(files) if episodes.is_file(f[0], season, episode)}
+        video = best_versions(hits, VIDEO)
+        if video:
+            return video | {i for i, (p, _) in hits.items() if PurePosixPath(p).suffix.lower() in SUBS}
+        videos = {i: f for i, f in enumerate(files) if "sample" not in f[0].lower()}
+        videos = best_versions(videos, VIDEO)
+        if len(videos) > 1:
+            return None
+        if videos:  # um vídeo só, com nome que não diz o episódio
+            return videos
     if meta.get("webseed"):
-        # O Internet Archive guarda o mesmo vídeo em vários formatos: fica o maior de cada.
-        exts = AUDIO if meta.get("kind") == "audio" else VIDEO
-        best = {}
-        for i, (p, size) in enumerate(files):
-            path = PurePosixPath(p)
-            if path.suffix.lower() in exts:
-                stem = re.sub(r"(?:_512kb|_vbr|_64kb|\.ia|_hd)$", "", path.stem, flags=re.I)
-                if stem not in best or size > files[best[stem]][1]:
-                    best[stem] = i
-        return set(best.values())
+        return best_versions(dict(enumerate(files)), AUDIO if meta.get("kind") == "audio" else VIDEO)
     return set()
 
 
@@ -227,8 +238,11 @@ class Engine:
         fs = t.info.files()
         files = [(fs.file_path(i), fs.file_size(i)) for i in range(fs.num_files())]
         want = pick_files(files, t.meta)
-        if want:
+        t.meta["missing"] = want is None
+        if want or want is None:
+            want = want or set()
             t.handle.prioritize_files([4 if i in want else 0 for i in range(len(files))])
+        self.save_meta(t)
         self.save_resume(t)
         self.spawn(self.patch(t))
         self.spawn(self.probe(t))
@@ -258,9 +272,9 @@ class Engine:
         if key in self.torrents:
             old = self.torrents[key]
             if old.info:  # outro episódio do mesmo pacote: soma aos arquivos já pedidos
-                files = [(old.info.files().file_path(i), 0) for i in range(old.info.num_files())]
+                files = [(old.info.files().file_path(i), old.info.files().file_size(i)) for i in range(old.info.num_files())]
                 old_want = {i for i, *_, prio in old.files() if prio}
-                want = pick_files(files, {**meta, "webseed": False})
+                want = pick_files(files, {**meta, "webseed": False}) or set()
                 if want - old_want:
                     self.select(key, want | old_want)
             self.resume(key)
@@ -309,7 +323,7 @@ class Engine:
         t = self.find(key)
         if not t.info:
             raise EngineError("ainda buscando os metadados")
-        t.flushed = t.meta["sealed"] = False
+        t.flushed = t.meta["sealed"] = t.meta["missing"] = False
         self.save_meta(t)
         t.handle.prioritize_files([4 if i in want else 0 for i in range(t.info.num_files())])
         t.handle.flush_cache()
@@ -446,7 +460,7 @@ class Engine:
             done = wanted
         state = "erro" if s.errc.value() else "pausado" if t.meta.get("paused") else \
             "metadados" if not t.info else "verificando" if "checking" in str(s.state) else \
-            "semeando" if s.is_finished or t.meta.get("sealed") else "na fila" if s.flags & lt.torrent_flags.paused else "baixando"
+            "sem episódio" if t.meta.get("missing") else "semeando" if s.is_finished or t.meta.get("sealed") else "na fila" if s.flags & lt.torrent_flags.paused else "baixando"
         progress = t.handle.file_progress() if t.info else []
         return {
             "key": t.key, "name": t.meta["name"], "title": t.meta.get("title", ""), "kind": t.meta.get("kind", ""),
@@ -456,7 +470,7 @@ class Engine:
             "peers": s.num_peers, "seeds": s.num_seeds,
             "ratio": s.all_time_upload / wanted if wanted else 0,
             "added": t.meta["added"], "tracks": t.meta["tracks"], "probing": t.probing,
-            "subs": [{"lang": x["lang"], "name": Path(x["path"]).name} for x in t.meta["subs"]],
+            "missing": bool(t.meta.get("missing")), "subs": [{"lang": x["lang"], "name": Path(x["path"]).name} for x in t.meta["subs"]],
             "files": [{"index": i, "path": str(p.relative_to(t.root)), "size": size, "wanted": bool(prio),
                        "done": size if prio and t.meta.get("sealed") else progress[i] if i < len(progress) else 0,
                        "media": p.suffix.lower() in VIDEO | AUDIO}
@@ -579,7 +593,10 @@ class Engine:
                     await asyncio.sleep(0.2)
                 fs = t.info.files()
                 files = [(fs.file_path(i), fs.file_size(i)) for i in range(fs.num_files())]
-                want = pick_files(files, meta) or range(len(files))
+                want = pick_files(files, meta)
+                if want is None:
+                    raise EngineError("este episódio não está no pacote")
+                want = want or range(len(files))
                 media = [i for i in want if PurePosixPath(files[i][0]).suffix.lower() in VIDEO | AUDIO]
                 if not media:
                     raise EngineError("nenhum áudio ou vídeo neste torrent")

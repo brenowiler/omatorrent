@@ -142,6 +142,8 @@ def identity(link):
     """Identifica o conteúdo de um link, sem guardar o endereço (que pode conter chave)."""
     what = f"{link['hash']}:{link.get('file')}" if "hash" in link else \
         link.get("ref") or link.get("http") or link.get("stream") or link.get("url") or ""
+    if link.get("episode"):
+        what += ":%d:%d" % tuple(link["episode"])
     return hashlib.sha1(what.encode()).hexdigest()
 
 

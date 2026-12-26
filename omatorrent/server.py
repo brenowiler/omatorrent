@@ -199,7 +199,7 @@ class App:
                     raise EngineError("o servidor demorou demais para enviar o áudio") from None
             else:
                 source = await self.torrent_source(link)
-                found = await self.engine.check(source, {"file": link.get("file")},
+                found = await self.engine.check(source, {"file": link.get("file"), **dict(zip(("season", "episode"), link.get("episode") or ()))},
                                                 lambda key: self.local_source(f"/check/{key}"), trust, limit)
         if not any(t["type"] == "audio" for t in found):
             raise EngineError("não consegui ler o áudio deste arquivo")

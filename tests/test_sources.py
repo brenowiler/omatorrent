@@ -83,6 +83,27 @@ class Dubbed(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(read("A Noite dos Mortos-Vivos 1968 Dublado"), (["pt-BR"], [], False))
         self.assertEqual(read("Night.of.the.Living.Dead.1968.720p"), ([], [], False))
 
+    async def test_episode_shows_only_the_episode(self):
+        sources = Sources({**DEFAULTS, "addons": [], "torznab": [{"name": "Idx", "url": "http://x", "key": "k"}]}, None)
+        names = ["V.2009.S01E01.1080p", "V.S01E02.1080p", "V S01-S02 1080p", "V S02 1080p", "V Wars S01E01"]
+        rss = "<rss><channel>" + "".join(f"<item><title>{n}</title><link>http://x/{i}</link></item>" for i, n in enumerate(names)) + "</channel></rss>"
+
+        async def get(url, **kw):
+            return rss.encode()
+
+        async def reply(url, **kw):
+            if "/metadata/" in url:
+                return {"result": [{"name": f"s01e0{n}-x{v}.mp4", "size": "400"} for n in (1, 2) for v in ("", ".ia")]}
+            return {"response": {"docs": [{"identifier": "v_visitantes", "title": "v_visitantes", "language": "por", "item_size": 16000}]}}
+        sources.get, sources.get_json = get, reply
+        items, errors = await sources.streams("series", "x:1:1", "V - Visitantes", "2009", "1", "1")
+        self.assertEqual([(r["name"], r["size"], r["audio"]) for r in items], [("s01e01-x.mp4  (v_visitantes)", 400, ["pt"])])
+        self.assertTrue((await sources.listen_url(sources.items[items[0]["id"]]["link"])).endswith("/s01e01-x.mp4"))
+        items, errors = await sources.streams("series", "x:1:1", "V", "2009", "1", "1")
+        self.assertEqual([(r["name"], bool(r.get("pack"))) for r in items if r["source"] == "Idx"],
+                         [("V.2009.S01E01.1080p", False), ("V S01-S02 1080p", True)])
+        self.assertEqual(errors, [])
+
     async def test_titles(self):
         sources, asked = Sources(DEFAULTS, None), []
 

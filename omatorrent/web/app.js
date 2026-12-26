@@ -102,9 +102,10 @@ function releaseRow(r) {
 function releaseButton(r) {
   const want = $('#f-audio').value, off = r.checked && want && !same(r.audio, want);
   return el('button', {class: 'row' + (off ? ' off' : ''), onclick: run(() => r.direct ? play({id: r.id}) : download(r))},
-    el('span', {class: 't'}, r.name),
+    el('span', {class: 't'}, r.pack && S.episode ? `T${S.episode.season} E${S.episode.episode}  ${S.episode.name}` : r.name),
+    r.pack && el('span', {class: 'm'}, `baixa só este episódio, de: ${r.name}`),
     el('span', {class: 'm'},
-      el('span', {}, r.source), r.quality && el('span', {}, r.quality), r.size ? el('span', {}, size(r.size)) : null,
+      el('span', {}, r.source), r.quality && el('span', {}, r.quality), r.size ? el('span', {}, (r.pack ? 'pacote de ' : '') + size(r.size)) : null,
       r.seeds != null && el('span', {class: r.seeds ? 'ok' : 'bad'}, `${r.seeds} seeds`), (r.webseed || r.hosted) && el('span', {class: 'ok'}, 'servidor direto'),
       r.votes ? el('span', {class: 'warn'}, `★ ${r.rating.toFixed(1).replace('.', ',')} (${r.votes})`) : null, r.popularity ? el('span', {}, `${count(r.popularity)} ${r.source === 'Internet Archive' ? 'downloads' : 'visualizações'}`) : null,
       el('span', {class: r.audio.length ? 'tag' : '', title: r.failed || ''}, 'áudio ', r.audio.length ? flags(r.audio, r.guess ? ': provável, pelo nome' : r.checked ? ': conferido no arquivo' : ': informado pela fonte') : r.checking ? 'identificando…' : r.silent ? 'sem fala' : r.failed ? 'não identificado' : r.multi ? 'multi' : '?', r.guess ? ' ?' : r.checked && !r.silent ? ' ✓' : ''),
@@ -214,7 +215,7 @@ function renderDetail() {
     }
     out.push(el('h3', {}, 'torrents'));
     if (S.streams === 'busy' || !S.streams) out.push(el('p', {class: 'dim'}, 'buscando…'));
-    else out.push(...errorList(S.streams.errors), ...releaseList(S.streams.releases, 'Nada encontrado para este título. Adicione addons ou indexadores na área 3.'));
+    else out.push(...errorList(S.streams.errors), ...releaseList(S.streams.releases, (S.episode ? 'Não encontrei este episódio.' : 'Nada encontrado para este título.') + ' Adicione addons ou indexadores na área 3.'));
   }
   put('#detail', out);
 }
@@ -280,6 +281,7 @@ function torrentDetail(t) {
     t.probing && !t.tracks.some(x => x.lang) ? el('p', {class: 'dim'}, 'identificando o idioma do arquivo…') : null, missing(t),
     t.tracks.length ? [el('h3', {}, 'faixas no arquivo'), el('p', {}, 'áudio: ', tracks('audio'), el('br'), 'legendas embutidas: ', tracks('subtitle'))] : null,
     t.subs.length ? [el('h3', {}, 'legendas baixadas'), t.subs.map(s => el('p', {}, s.name))] : null,
+    t.missing && el('p', {class: 'warn'}, '! Não achei o episódio neste pacote, e nada foi baixado. Marque abaixo o arquivo que você quer.'),
     el('h3', {}, 'arquivos'), !t.files.length && el('p', {class: 'dim'}, 'buscando metadados nos peers…'),
     t.files.map(f => el('div', {class: 'line'},
       !t.http && el('input', {type: 'checkbox', checked: f.wanted, 'aria-label': 'Baixar ' + f.path, onchange: e => act('files', {wanted: t.files.filter(x => x === f ? e.target.checked : x.wanted).map(x => x.index)})()}),

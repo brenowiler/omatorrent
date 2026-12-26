@@ -6,7 +6,6 @@ import ipaddress
 import json
 import re
 import time
-import unicodedata
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime
@@ -14,10 +13,11 @@ from urllib.parse import quote, urljoin, urlsplit
 
 from aiohttp import ClientError, ClientTimeout
 
-from . import lang
+from . import episodes, lang
 from .collections import COLLECTIONS
 from .config import write_private
-from .engine import AUDIO, VIDEO
+from .engine import AUDIO, VIDEO, pick_files
+from .episodes import fold
 from .tracks import Verdicts
 
 KINDS = {"movie": "2000", "series": "5000", "audio": "3000", "all": "2000,5000,3000"}
@@ -49,11 +49,6 @@ def quality(name):
 def size_from(text):
     m = re.search(r"(\d+(?:[.,]\d+)?)\s*([KMGT])i?B\b", text, re.I)
     return int(float(m[1].replace(",", ".")) * 1024 ** (" KMGT".index(m[2].upper()))) if m else 0
-
-
-def fold(text):
-    """Minúsculas sem acento, para comparar buscas."""
-    return "".join(c for c in unicodedata.normalize("NFD", text.lower()) if not unicodedata.combining(c))
 
 
 def public_https(url):
@@ -88,6 +83,7 @@ class Sources:
         except (AttributeError, OSError, ValueError):
             self.names = {}  # IMDb -> títulos em português
         self.feeds = {}  # url -> (validade, episódios)
+        self.listings = {}  # item do Archive -> arquivos
         self.manifests = {}  # url -> (expira, manifest)
         # Links ficam no servidor (podem conter chave de API); o navegador só vê o id.
         self.items = OrderedDict()
@@ -371,13 +367,61 @@ class Sources:
         tag = episode_tag(season, episode)
         local = await self.local_titles(id_) if "pt-BR" in (audio, subs) else []
         # O que a pessoa digitou só serve se for um título, não um pedaço dele.
-        if not local and len(fold(typed).split()) > 1:
-            local = [typed]
+        # "V: Visitantes" completa um título curto como "V", que sozinho acha de tudo.
+        known, wrote = {" ".join(episodes.words(t)) for t in (name, *local)}, " ".join(episodes.words(typed))
+        if " " in wrote and wrote not in known and (not local or all(" " not in t for t in known) and wrote.split()[0] in known):
+            local = [typed, *local]
         titles = list({re.sub(r"[\W_]+", " ", fold(t)): t for t in reversed([name, *local])}.values())[::-1][:3]
         (a, e1), (b, e2) = await asyncio.gather(
             self.ask("stream", kind, id_, lambda d, m: self.parse_streams(d, m, titles)),
-            self.releases(f"{name} {tag or year}".strip(), kind, audio, subs, titles, year if kind == "movie" else "", tag or year))
+            self.releases(f"{name} {tag or year}".strip(), kind, audio, subs, titles, year if kind == "movie" else "", tag or year,
+                          (int(season or 0), int(episode), year) if episode else None))
         return a + b, e1 + e2
+
+    def only_episode(self, items, titles, season, episode, year):
+        """Dos torrents achados por texto, só os deste episódio ou os pacotes que o contêm."""
+        out = []
+        for r in items:
+            kind = episodes.match(r["name"], season, episode)
+            if not kind or not episodes.about(r["name"], titles, year):
+                continue
+            if kind == "pack":  # baixa só o episódio; o resto do pacote fica de fora
+                item = self.items[r["id"]]
+                r = self.with_link(item, {**item["link"], "episode": [season, episode]}, pack=True)
+            out.append(r)
+        return out
+
+    def with_link(self, item, link, **changes):
+        known = self.verdicts and self.verdicts.get(link)
+        return self.remember({**item, "link": link, **changes, **(self.checked(known) if known else {})})
+
+    async def archive_episode(self, query, kind, audio, title, titles, season, episode, year):
+        """Itens do Archive costumam trazer a série inteira: mostra só o arquivo do episódio."""
+        found = [r for r in await self.archive(query, kind, audio, title) if episodes.about(r["name"], titles, year)]
+
+        async def one(r):
+            item = self.items[r["id"]]
+            ident = item["link"]["url"].split("/")[4]
+            try:
+                if ident not in self.listings:
+                    data = await self.get_json(f"https://archive.org/metadata/{ident}/files", timeout=ClientTimeout(total=10))
+                    self.listings[ident] = [(f["name"], to_int(f.get("size"))) for f in data.get("result") or [] if f.get("name")]
+                    while len(self.listings) > 200:
+                        self.listings.pop(next(iter(self.listings)))
+            except (SourceError, ClientError, TimeoutError, AttributeError, KeyError, TypeError):
+                return None
+            files = self.listings[ident]
+            hits = [files[i] for i in pick_files(files, {"season": season, "episode": episode}) or ()
+                    if "." + files[i][0].rpartition(".")[2].lower() in VIDEO]
+            # Um vídeo só, sem número, vale apenas se o nome do item disser o episódio.
+            if not hits or not (episodes.is_file(hits[0][0], season, episode)
+                                or episodes.match(item["name"], season, episode) == "episode"):
+                return None
+            name, size = max(hits, key=lambda f: f[1])
+            link = {**item["link"], "listen": f"https://archive.org/download/{ident}/{quote(name)}", "episode": [season, episode]}
+            return self.with_link(item, link, name=f"{name.rpartition('/')[2]}  ({item['name']})", size=size,
+                                  quality=quality(name) or item["quality"])
+        return [r for r in await asyncio.gather(*(one(r) for r in found[:12])) if r]
 
     # ---------- Torrents por texto ----------
     @staticmethod
@@ -393,10 +437,12 @@ class Sources:
                 out.append(f"{titles[0]} {word}")
         return list(dict.fromkeys(out))[:4]
 
-    async def releases(self, query, kind, audio="", subs="", titles=(), year="", suffix=""):
-        """`titles`: nomes de um título já escolhido, o original primeiro."""
+    async def releases(self, query, kind, audio="", subs="", titles=(), year="", suffix="", episode=None):
+        """`titles`: nomes de um título já escolhido, o original primeiro. `episode`: (temporada, episódio, ano da série)."""
         titles, jobs = list(titles), []
-        if self.cfg["archive"]:
+        if self.cfg["archive"] and episode:
+            jobs += [("Internet Archive", self.archive_episode(query, kind, audio, t, titles, *episode)) for t in titles]
+        elif self.cfg["archive"]:
             jobs += [("Internet Archive", self.archive(query, kind, audio, t, year)) for t in titles or [""]]
         if self.cfg["peertube"] and not titles and kind != "series":  # filmes de catálogo não estão lá
             jobs.append(("PeerTube", self.peertube(query, kind, audio)))
@@ -405,13 +451,13 @@ class Sources:
         if not titles and kind in ("all", "audio"):
             jobs += [(self.feed_name(u), self.podcast(u, query)) for u in self.cfg["podcasts"]]
         for t in self.cfg["torznab"]:
-            jobs += [(t["name"], self.torznab(t, q, kind, titles)) for q in self.queries(query, audio, subs, titles, suffix)]
+            jobs += [(t["name"], self.torznab(t, q, kind, titles, episode)) for q in self.queries(query, audio, subs, titles, suffix)]
         items, errors = await self.gather(jobs)
         unique = {x["id"]: x for x in items}
-        ranked = sorted(unique.values(), key=lambda x: x["seeds"] or 0, reverse=True)
+        ranked = sorted(unique.values(), key=lambda x: (not x.get("pack"), x["seeds"] or 0), reverse=True)
         return ranked, list(dict.fromkeys(errors))
 
-    async def torznab(self, t, query, kind, title=()):
+    async def torznab(self, t, query, kind, title=(), episode=None):
         body = await self.get(t["url"], params={"t": "search", "q": query, "cat": KINDS[kind], "apikey": t["key"]})
         try:
             root = ET.fromstring(body)
@@ -432,7 +478,7 @@ class Sources:
                 item.findtext("title") or "?", item.findtext("jackettindexer") or item.findtext("prowlarrindexer") or t["name"],
                 {"url": url}, size=to_int(item.findtext("size") or attrs.get("size")),
                 seeds=to_int(attrs.get("seeders")), audio=audio, subs=subs | named[0] | named[1], title=title))
-        return out
+        return self.only_episode(out, title, *episode) if episode else out
 
     async def archive(self, query, kind, audio="", title="", year=""):
         words = re.sub(r"[^\w\s]", " ", title or query)

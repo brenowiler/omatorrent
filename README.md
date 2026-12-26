@@ -91,6 +91,8 @@ O idioma de cada resultado vem do nome e da descrição: "Dublado", "iTA-ENG", "
 
 Para achar dublagem, escolha **áudio: Português (BR)** antes de abrir o filme ou a série. Os indexadores passam a ser consultados também pelo título brasileiro (obtido na Wikidata, ou o que você digitou) e com a palavra "dublado". Um release com o nome brasileiro e sem outra indicação aparece como **provável**.
 
+Ao abrir um episódio, a lista mostra só ele. De um pacote com a temporada ou a série inteira, só o arquivo do episódio é baixado; se ele não estiver lá, nada é baixado e a área 2 deixa você escolher.
+
 O idioma aparece como bandeira; passe o mouse para ver o nome e de onde veio a informação. Português sem indicação de país mostra as bandeiras do Brasil e de Portugal.
 
 Os 8 primeiros resultados sem idioma são conferidos sozinhos a cada busca, e o botão **idioma?** confere os demais. A verificação lê o próprio arquivo sem baixá-lo inteiro. Primeiro lê as etiquetas das faixas; se elas não dizem, ouve até três trechos de 25 segundos e reconhece a língua falada. **✓** marca o que foi conferido, e o resultado fica guardado para as próximas buscas.
