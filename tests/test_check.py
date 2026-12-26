@@ -32,7 +32,7 @@ class Check(unittest.IsolatedAsyncioTestCase):
         subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "anoisesrc=d=300:r=48000", "-ac", "2", "-c:a", "pcm_s16le",
                         "-metadata:s:a:0", "language=por", str(base / "seed/v.mkv")], check=True)
         cfg = Config({"OMAT_CONFIG_DIR": str(base / "cfg"), "OMAT_DOWNLOADS": str(base / "dl"), "OMAT_BT_PORT": str(free_port())})
-        cfg.update(addons=[], trackers=[], torznab=[], podcasts=[], archive=False, peertube=False, eduplay=False)
+        cfg.update(tracker_list="off", addons=[], trackers=[], torznab=[], podcasts=[], archive=False, peertube=False, eduplay=False)
         self.app = App(cfg)
         self.client = TestClient(TestServer(self.app.build()))
         await self.client.start_server()

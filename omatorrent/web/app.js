@@ -59,7 +59,10 @@ const SORTS = {
   popularity: r => Math.log1p(r.popularity || 0) + Math.log1p((r.seeds || 0) * 50),
 };
 const count = n => new Intl.NumberFormat('pt-BR', {notation: 'compact'}).format(n);
-function visible(items) {
+// Ninguém enviando, ou link que não abre. Servidor direto não depende de seeds.
+const dead = r => !!r.dead || (r.seeds === 0 && !hosted(r));
+const visible = items => S.showDead ? pick(items) : pick(items).filter(r => !dead(r));
+function pick(items) {
   if (items.kept) return items.kept;  // conferindo idiomas: a lista não pode pular sob o mouse
   const a = $('#f-audio').value, s = $('#f-subs').value, loose = $('#f-unknown').checked;
   const pass = (list, want, multi) => !want || same(list, want) || (loose && (!list.length || multi));
@@ -91,18 +94,28 @@ const hosted = r => r.webseed || r.hosted || r.direct;
 const toCheck = items => visible(items).filter(r => unknown(r) && !r.failed && (hosted(r) || (S.cfg.auto_check === 'all' && r.seeds))).slice(0, 8);
 // Uma lista nova encerra a conferência da anterior.
 function stopChecks() { S.checks?.abort(); S.checks = new AbortController(); }
-function autoCheck(items) {
-  if (S.cfg.auto_check !== 'off' && S.cfg.probe) checkMany(toCheck(items), S.checks.signal);
+async function autoCheck(items) {
+  const signal = S.checks.signal;
+  if (items.length) {
+    const found = await api('alive', {ids: items.map(r => r.id)}, signal).catch(() => ({}));
+    if (signal.aborted) return;
+    for (const r of items) Object.assign(r, found[r.id]);
+    redraw();
+  }
+  if (S.cfg.auto_check !== 'off' && S.cfg.probe) checkMany(toCheck(items), signal);
 }
 function releaseRow(r) {
   const row = releaseButton(r);
-  return !unknown(r) ? row : el('div', {class: 'pair'}, row,
+  return !unknown(r) || dead(r) ? row : el('div', {class: 'pair'}, row,
     el('button', {disabled: !!r.checking, title: 'Descobre o idioma do áudio sem baixar tudo', onclick: () => check(r)}, r.checking ? 'ouvindo…' : 'idioma?'));
 }
 function releaseButton(r) {
   const want = $('#f-audio').value, off = r.checked && want && !same(r.audio, want);
-  return el('button', {class: 'row' + (off ? ' off' : ''), onclick: run(() => r.direct ? play({id: r.id}) : download(r))},
-    el('span', {class: 't'}, r.pack && S.episode ? `T${S.episode.season} E${S.episode.episode}  ${S.episode.name}` : r.name),
+  // Alguns addons mandam só a qualidade como nome.
+  const at = S.episode ? `T${S.episode.season} E${S.episode.episode}  ${S.episode.name}` : S.title?.name;
+  const bare = /^\W*(\d{3,4}p|4k|(full ?)?hd|sd)?\W*$/i.test(r.name) && at;
+  return el('button', {class: 'row' + (off || dead(r) ? ' off' : ''), onclick: run(() => r.direct ? play({id: r.id}) : download(r))},
+    el('span', {class: 't'}, (r.pack && S.episode) || bare ? at : r.name),
     r.pack && el('span', {class: 'm'}, `baixa só este episódio, de: ${r.name}`),
     el('span', {class: 'm'},
       el('span', {}, r.source), r.quality && el('span', {}, r.quality), r.size ? el('span', {}, (r.pack ? 'pacote de ' : '') + size(r.size)) : null,
@@ -110,14 +123,15 @@ function releaseButton(r) {
       r.votes ? el('span', {class: 'warn'}, `★ ${r.rating.toFixed(1).replace('.', ',')} (${r.votes})`) : null, r.popularity ? el('span', {}, `${count(r.popularity)} ${r.source === 'Internet Archive' ? 'downloads' : 'visualizações'}`) : null,
       el('span', {class: r.audio.length ? 'tag' : '', title: r.failed || ''}, 'áudio ', r.audio.length ? flags(r.audio, r.guess ? ': provável, pelo nome' : r.checked ? ': conferido no arquivo' : ': informado pela fonte') : r.checking ? 'identificando…' : r.silent ? 'sem fala' : r.failed ? 'não identificado' : r.multi ? 'multi' : '?', r.guess ? ' ?' : r.checked && !r.silent ? ' ✓' : ''),
       r.subs.length ? el('span', {class: 'tag sub'}, 'leg. ', flags(r.subs)) : null,
-      r.direct && el('span', {class: 'warn'}, 'link direto: toca no Kodi')));
+      r.dead ? el('span', {class: 'bad'}, 'link ' + r.dead) : r.direct && el('span', {class: r.up ? 'ok' : 'warn'}, r.up ? 'link no ar: toca no Kodi' : 'link direto: toca no Kodi')));
 }
 function releaseList(items, empty) {
-  const shown = visible(items), hidden = items.length - shown.length;
+  const shown = visible(items), all = pick(items), gone = all.filter(dead).length, hidden = items.length - all.length;
   const open = toCheck(items), busy = items.some(r => r.checking);
   return [open.length > 1 || busy ? el('div', {class: 'acts'}, el('button', {disabled: busy, onclick: () => checkMany(open, S.checks.signal)}, busy ? 'identificando idiomas…' : `identificar o idioma de ${open.length} resultados`)) : null,
     ...shown.slice(0, 200).map(releaseRow),
-    !shown.length && el('p', {class: 'dim'}, empty),
+    !shown.length && el('p', {class: 'dim'}, gone ? 'O que encontrei não está mais disponível.' : empty),
+    gone ? el('div', {class: 'acts'}, el('button', {onclick: () => { S.showDead = !S.showDead; redraw(); }}, S.showDead ? `esconder ${gone} sem seeds ou fora do ar` : `mostrar ${gone} sem seeds ou fora do ar`)) : null,
     hidden ? el('p', {class: 'dim'}, `${hidden} fora do filtro de idioma.`) : null];
 }
 const errorList = list => (list || []).map(e => el('p', {class: 'warn'}, '! ' + e));
@@ -243,7 +257,7 @@ function torrentRow(t, mini) {
     el('div', {class: 'meter' + (t.progress >= 1 ? ' done' : '')}, el('i', {style: `width:${(t.progress * 100).toFixed(1)}%`})),
     el('span', {class: 'm'}, el('span', {class: COLORS[t.state] || ''}, t.state), el('span', {}, `${Math.floor(t.progress * 100)}%`),
       t.size ? el('span', {}, size(t.size)) : null, t.down ? el('span', {}, `↓ ${size(t.down)}/s`) : null, t.up ? el('span', {}, `↑ ${size(t.up)}/s`) : null,
-      !mini && !t.http && el('span', {}, `${t.peers} peers`), !mini && t.tracks.some(x => x.type === 'audio' && x.lang) ? el('span', {class: 'tag'}, 'áudio ', flags(t.tracks.filter(x => x.type === 'audio' && x.lang).map(x => x.lang))) : null, !mini && t.subs.length ? el('span', {class: 'tag sub'}, 'leg. ', flags(t.subs.map(s => s.lang))) : null));
+      !mini && !t.http && el('span', {}, `${t.peers} peers`), !t.http && t.state === 'baixando' && !t.peers && Date.now() / 1000 - t.added > 120 ? el('span', {class: 'bad'}, 'ninguém enviando') : null, !mini && t.tracks.some(x => x.type === 'audio' && x.lang) ? el('span', {class: 'tag'}, 'áudio ', flags(t.tracks.filter(x => x.type === 'audio' && x.lang).map(x => x.lang))) : null, !mini && t.subs.length ? el('span', {class: 'tag sub'}, 'leg. ', flags(t.subs.map(s => s.lang))) : null));
 }
 function keepFocus(sel, draw) {
   const had = document.activeElement?.closest(sel) && document.activeElement;
@@ -381,7 +395,10 @@ function renderConfig() {
     el('h3', {}, 'podcasts'), el('p', {class: 'dim'}, 'Já vêm Rádio Senado, Rádio USP e Podcast Unesp. Adicione o endereço RSS de qualquer podcast.'),
     form('salvar podcasts', [field('Um por linha', {name: 'podcasts', rows: 7, value: c.podcasts.join('\n')})], d => save('settings', {podcasts: d.podcasts.split('\n')})),
     el('h3', {}, 'trackers de anúncio'), el('p', {class: 'dim'}, 'Somados a links magnet para achar mais peers. Nunca são usados em arquivos .torrent.'),
-    form('salvar trackers', [field('Um por linha', {name: 'trackers', rows: 7, value: c.trackers.join('\n')})], d => save('settings', {trackers: d.trackers.split('\n')})));
+    el('p', {}, 'Lista automática ', el('a', {href: 'https://github.com/ngosang/trackerslist', target: '_blank', rel: 'noreferrer'}, 'ngosang/trackerslist'), ', atualizada todo dia. ',
+      el('span', {class: 'dim'}, c.listed.count ? `${c.listed.count} trackers, de ${new Date(c.listed.updated * 1000).toLocaleString('pt-BR')}.` : c.tracker_list === 'off' ? 'Desligada.' : 'Ainda não baixada' + (c.listed.error ? ` (${c.listed.error}).` : '.'))),
+    el('div', {class: 'acts'}, [['best', 'os melhores'], ['all', 'todos'], ['off', 'desligada']].map(([k, v]) => el('button', {class: c.tracker_list === k ? 'main' : '', onclick: run(() => save('settings', {tracker_list: k}))}, v))),
+    form('salvar trackers', [field('Seus trackers, um por linha', {name: 'trackers', rows: 7, value: c.trackers.join('\n')})], d => save('settings', {trackers: d.trackers.split('\n')})));
   renderTests();
   put('#kodi', el('h3', {}, 'ver os arquivos no Kodi'), el('p', {}, 'Em Vídeos, Arquivos, Adicionar vídeos, digite este endereço:'), el('p', {}, el('code', {}, c.media_url)),
     el('p', {class: 'dim'}, c.protected ? `Usuário ${c.auth_user} e a senha definida em OMAT_PASSWORD.` : 'Sem senha: qualquer aparelho da rede acessa. Defina OMAT_PASSWORD para proteger.'),

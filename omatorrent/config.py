@@ -35,6 +35,7 @@ DEFAULTS = {
     ],
     "torznab": [],  # {"name", "url", "key"}
     "trackers": TRACKERS,
+    "tracker_list": "best",  # ngosang/trackerslist, atualizada todo dia: best, all ou off
     "down_kib": 0,
     "up_kib": 0,
     "ratio": 1.0,  # para de semear ao atingir; 0 = sem limite
@@ -67,6 +68,7 @@ class Config:
         self.downloads.mkdir(parents=True, exist_ok=True)
         self.file = self.dir / "config.json"
         saved = json.loads(self.file.read_text()) if self.file.exists() else {}
+        self.listed = []  # trackers da lista automática (ver trackers.py)
         self.data = {**json.loads(json.dumps(DEFAULTS)), **saved}
         if not saved and SOURCES.is_file():
             from .share import merge
@@ -77,6 +79,10 @@ class Config:
 
     def __getitem__(self, key):
         return self.data[key]
+
+    def announce(self):
+        """Trackers do usuário e os da lista automática."""
+        return list(dict.fromkeys([*self.data["trackers"], *self.listed]))
 
     def update(self, **values):
         self.data.update(values)

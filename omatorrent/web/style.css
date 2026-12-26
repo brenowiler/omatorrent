@@ -58,6 +58,7 @@ p{margin:4px 0 10px;max-width:75ch}
 code{color:var(--warn);overflow-wrap:anywhere;user-select:all}
 
 .row{display:block;width:100%;text-align:left;border:0;padding:6px 10px;cursor:pointer}
+a{color:var(--a)}
 .row.off{opacity:.55}
 .flag{font-family:"Noto Color Emoji","Apple Color Emoji","Segoe UI Emoji",sans-serif;font-size:1.15em;line-height:1;margin-right:4px;cursor:help}
 @media(hover:none){.flag::after{content:" " attr(aria-label);font:12px ui-monospace,monospace}}

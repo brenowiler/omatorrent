@@ -256,7 +256,7 @@ class Engine:
             else:
                 p = lt.parse_magnet_uri(source)
                 have = set(p.trackers)
-                extra = [x for x in self.cfg["trackers"] if x not in have]
+                extra = [x for x in self.cfg.announce() if x not in have]
                 p.trackers = list(p.trackers) + extra
                 p.tracker_tiers = list(p.tracker_tiers) + [1] * len(extra)
         except (RuntimeError, ValueError) as e:

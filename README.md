@@ -93,6 +93,10 @@ Para achar dublagem, escolha **áudio: Português (BR)** antes de abrir o filme 
 
 Ao abrir um episódio, a lista mostra só ele. De um pacote com a temporada ou a série inteira, só o arquivo do episódio é baixado; se ele não estiver lá, nada é baixado e a área 2 deixa você escolher.
 
+Resultados sem ninguém enviando e links diretos que não abrem somem da lista logo depois da busca; um botão no fim dela mostra o que foi escondido. Para isso, o app pergunta aos trackers públicos quantos seeds cada torrent tem (sem se conectar aos peers) e testa os links diretos dos addons. Quando os trackers não respondem, o resultado continua na lista sem o número de seeds.
+
+Os trackers de anúncio vêm da [ngosang/trackerslist](https://github.com/ngosang/trackerslist), atualizada uma vez por dia, somados aos seus. A área 3 permite usar só os melhores, todos ou nenhum. Eles valem para links magnet adicionados a partir daí.
+
 O idioma aparece como bandeira; passe o mouse para ver o nome e de onde veio a informação. Português sem indicação de país mostra as bandeiras do Brasil e de Portugal.
 
 Os 8 primeiros resultados sem idioma são conferidos sozinhos a cada busca, e o botão **idioma?** confere os demais. A verificação lê o próprio arquivo sem baixá-lo inteiro. Primeiro lê as etiquetas das faixas; se elas não dizem, ouve até três trechos de 25 segundos e reconhece a língua falada. **✓** marca o que foi conferido, e o resultado fica guardado para as próximas buscas.

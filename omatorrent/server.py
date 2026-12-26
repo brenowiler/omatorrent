@@ -11,7 +11,7 @@ from urllib.parse import quote, urlsplit
 import aiohttp
 from aiohttp import web
 
-from . import kodi, lang, share, tracks
+from . import kodi, lang, share, tracks, trackers
 from .collections import COLLECTIONS
 from .config import Config
 from .direct import Direct
@@ -62,6 +62,9 @@ class App:
         self.http = aiohttp.ClientSession(trust_env=True, timeout=aiohttp.ClientTimeout(total=25),
                                           headers={"User-Agent": "omatorrent"})
         self.sources = Sources(self.cfg, self.http)
+        self.trackers = trackers.TrackerList(self.cfg, self.sources.get)
+        self.trackers.load()
+        updating = asyncio.create_task(self.trackers.run())
         self.engine.fetch = self.fetch_range
         self.engine.archive_hashes = self.sources.archive_hashes
         self.engine.stream_source = self.stream_source
@@ -71,6 +74,7 @@ class App:
         await self.engine.start()
         await self.direct.start()
         yield
+        updating.cancel()
         await self.direct.stop()
         await self.engine.stop()
         await self.http.close()
@@ -114,6 +118,7 @@ class App:
         r.add_post("/api/torznab", self.torznab)
         r.add_get("/api/search", self.search)
         r.add_post("/api/check", self.check)
+        r.add_post("/api/alive", self.alive)
         r.add_get("/check/{key}", self.check_file)
         r.add_get("/api/sources/test", self.test_source)
         r.add_get("/api/sources/export", self.export)
@@ -168,6 +173,16 @@ class App:
         return web.json_response({"subs": [self.sources.remember(x) for x in items], "errors": errors})
 
     # ---------- verificação ----------
+    async def alive(self, request):
+        """Quais resultados ainda têm quem envie ou servidor que responda."""
+        ids = [str(i) for i in (await request.json())["ids"]][:300]
+        items = {i: self.sources.items[i] for i in ids if i in self.sources.items}
+        found = await trackers.alive(items, self.http, self.cfg.announce())
+        for i, x in found.items():
+            if x.get("seeds") is not None:
+                items[i]["seeds"] = x["seeds"]
+        return web.json_response(found)
+
     async def check(self, request):
         """Descobre o idioma do áudio de um resultado antes de baixar."""
         job = asyncio.ensure_future(self.identify(await request.json()))
@@ -336,7 +351,8 @@ class App:
         c = self.cfg
         return web.json_response({
             **{k: c[k] for k in ("theme", "audio", "subs", "sub_langs", "archive", "peertube", "eduplay", "auto_check", "podcasts", "down_kib", "up_kib", "ratio",
-                                 "public_url", "trackers")},
+                                 "public_url", "trackers", "tracker_list")},
+            "listed": {"count": len(c.listed), "updated": self.trackers.updated(), "error": self.trackers.error},
             "collections": [{"id": k, "name": v[0], "about": v[1]} for k, v in COLLECTIONS.items()] + [
                 {"id": "radios", "name": "Rádios públicas e podcasts", "about": "Episódios recentes de Rádio Senado, Rádio USP, Podcast Unesp e dos que você adicionar"}],
             "testable": [{"key": k, "name": v} for k, v in self.sources.testable()], "listen": tracks.can_listen(), "probe": bool(shutil.which("ffprobe")),
@@ -360,6 +376,8 @@ class App:
                 new[k] = bool(b[k])
         if b.get("auto_check") in ("all", "direct", "off"):
             new["auto_check"] = b["auto_check"]
+        if b.get("tracker_list") in ("best", "all", "off"):
+            new["tracker_list"] = b["tracker_list"]
         for k in ("down_kib", "up_kib"):
             if k in b:
                 new[k] = min(max(0, int(b[k])), 2_000_000)
@@ -377,6 +395,8 @@ class App:
             new["kodi"] = {"url": self.http_url(k["url"], empty=True), "user": str(k.get("user") or ""),
                            "password": str(k["password"]) if k.get("password") else self.cfg["kodi"]["password"]}
         self.cfg.update(**new)
+        if "tracker_list" in new:
+            await self.trackers.refresh()
         self.engine.apply_limits()
         return await self.settings(request)
 
