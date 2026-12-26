@@ -89,6 +89,8 @@ O idioma de cada resultado vem do nome e da descrição: "Dublado", "iTA-ENG", "
 - **provável** marca o português deduzido do contexto, como "Dual Áudio" sem dizer quais línguas;
 - **?** ou **multi** indica que o nome não informa.
 
+Para achar dublagem, escolha **áudio: Português (BR)** antes de abrir o filme ou a série. Os indexadores passam a ser consultados também pelo título brasileiro (obtido na Wikidata, ou o que você digitou) e com a palavra "dublado". Um release com o nome brasileiro e sem outra indicação aparece como **provável**.
+
 Nesses casos, o botão **idioma?** confere o próprio arquivo sem baixá-lo inteiro. Primeiro lê as etiquetas das faixas; se elas não dizem, ouve até três trechos de 25 segundos e reconhece a língua falada. **✓** marca o que foi conferido, e o resultado fica guardado para as próximas buscas. Quando vários resultados vêm de servidor direto, um botão confere até 10 de uma vez.
 
 Durante o download a mesma verificação é automática, e a área 2 avisa se não houver áudio no idioma do filtro, a tempo de cancelar.

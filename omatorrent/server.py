@@ -159,7 +159,8 @@ class App:
     async def streams(self, request):
         q = request.query
         items, errors = await self.sources.streams(
-            self.kind(request), q["id"], q["name"], q.get("year", ""), q.get("season"), q.get("episode"))
+            self.kind(request), q["id"], q["name"], q.get("year", ""), q.get("season"), q.get("episode"),
+            q.get("audio", ""), q.get("subs", ""), q.get("typed", ""))
         return web.json_response({"releases": items, "errors": errors})
 
     async def subtitles(self, request):

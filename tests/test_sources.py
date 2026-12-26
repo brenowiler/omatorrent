@@ -62,6 +62,42 @@ class EduPlay(unittest.TestCase):
         self.assertIsNone(sources.eduplay_release({"id": 5, "name": "x"}, []))
 
 
+class Dubbed(unittest.IsolatedAsyncioTestCase):
+    TITLES = ["Night of the Living Dead", "A Noite dos Mortos-Vivos"]
+
+    def test_queries_use_the_brazilian_title(self):
+        q = Sources.queries
+        self.assertEqual(q("Night of the Living Dead 1968", "pt-BR", "", self.TITLES, "1968"), [
+            "Night of the Living Dead 1968", "A Noite dos Mortos-Vivos dublado", "A Noite dos Mortos-Vivos 1968",
+            "Night of the Living Dead dublado"])
+        self.assertEqual(q("samba", "pt-BR", "", [], ""), ["samba", "samba dublado"])
+        self.assertEqual(q("samba", "", "pt-BR", [], ""), ["samba", "samba legendado"])
+        self.assertEqual(q("x 1968", "en", "", self.TITLES, "1968"), ["x 1968"])
+
+    def test_brazilian_name_suggests_dubbing(self):
+        sources = Sources(DEFAULTS, None)
+        read = lambda name: (lambda r: (r["audio"], r["subs"], r["guess"]))(  # noqa: E731
+            sources.release(name, "x", {"url": name}, title=self.TITLES))
+        self.assertEqual(read("A.Noite.dos.Mortos-Vivos.1968.720p"), (["pt-BR"], [], True))
+        self.assertEqual(read("A Noite dos Mortos Vivos 1968 Legendado"), ([], ["pt-BR"], False))
+        self.assertEqual(read("A Noite dos Mortos-Vivos 1968 Dublado"), (["pt-BR"], [], False))
+        self.assertEqual(read("Night.of.the.Living.Dead.1968.720p"), ([], [], False))
+
+    async def test_titles(self):
+        sources, asked = Sources(DEFAULTS, None), []
+
+        async def reply(url, **kw):
+            asked.append(kw["params"]["query"])
+            return {"results": {"bindings": [{"l": {"xml:lang": "pt", "value": "Título (filme)"}},
+                                             {"l": {"xml:lang": "pt-br", "value": "Nome do Brasil"}}]}}
+        sources.get_json = reply
+        self.assertEqual(await sources.local_titles("tt0052520:1:2"), ["Nome do Brasil", "Título"])
+        await sources.local_titles("tt0052520:3:4")
+        self.assertEqual(len(asked), 1)
+        self.assertIn('"tt0052520"', asked[0])
+        self.assertEqual(await sources.local_titles('tt1" }'), [])
+
+
 class Catalogue(unittest.TestCase):
     def test_films_are_old_enough_for_the_public_domain(self):
         self.assertEqual(len(collections.FILMS), len(set(collections.FILMS)))

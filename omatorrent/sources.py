@@ -16,6 +16,7 @@ from aiohttp import ClientError, ClientTimeout
 
 from . import lang
 from .collections import COLLECTIONS
+from .config import write_private
 from .engine import AUDIO, VIDEO
 from .tracks import Verdicts
 
@@ -81,6 +82,11 @@ class Sources:
     def __init__(self, cfg, http):
         self.cfg, self.http = cfg, http
         self.verdicts = Verdicts(cfg.dir / "idiomas.json") if hasattr(cfg, "dir") else None
+        self.names_file = cfg.dir / "titulos.json" if hasattr(cfg, "dir") else None
+        try:
+            self.names = json.loads(self.names_file.read_text())
+        except (AttributeError, OSError, ValueError):
+            self.names = {}  # IMDb -> títulos em português
         self.feeds = {}  # url -> (validade, episódios)
         self.manifests = {}  # url -> (expira, manifest)
         # Links ficam no servidor (podem conter chave de API); o navegador só vê o id.
@@ -96,7 +102,13 @@ class Sources:
 
     def release(self, name, source, link, size=0, seeds=None, audio=(), subs=(), text="", title="", **extra):
         """`text`: descrição completa, quando houver. Idioma declarado pela fonte vence o deduzido."""
-        found = lang.detect(text or name, title)
+        # `title` pode ter vários nomes: vale o que abre o do release.
+        names = [title] if isinstance(title, str) else list(title)
+        head = fold(re.sub(r"[\W_]+", " ", re.sub(r"^\W*\[[^\]]*\]", "", name))).strip() + " "
+        used = max((t for t in names if head.startswith(fold(re.sub(r"[\W_]+", " ", t)).strip() + " ")), key=len, default="")
+        found = lang.detect(text or name, used or (names[0] if names else ""))
+        if used and used != names[0] and not (found["audio"] or found["subs"] or audio or subs):
+            found.update(audio=["pt-BR"], guess=True)  # nome brasileiro, sem dizer legendado
         if audio and found["guess"]:
             found.update(audio=[], guess=False)
         order = list(lang.NAMES)
@@ -303,7 +315,7 @@ class Sources:
                             "name": v.get("name") or v.get("title") or ""}
                            for v in m.get("videos") or [] if v.get("id")]}
 
-    def parse_streams(self, data, manifest, title=""):
+    def parse_streams(self, data, manifest, title=()):
         out = []
         for s in data.get("streams") or []:
             text = "\n".join(str(s[k]) for k in ("title", "description", "name") if s.get(k))
@@ -334,36 +346,72 @@ class Sources:
         items, errors = await self.ask("subtitles", kind, id_, parse)
         return items, errors
 
-    async def streams(self, kind, id_, name, year, season, episode):
+    async def local_titles(self, id_):
+        """Títulos brasileiros na Wikidata. Lançamentos dublados costumam usar esse nome, não o original."""
+        imdb = id_.split(":")[0]
+        if not re.fullmatch(r"tt\d{5,12}", imdb):
+            return []
+        if imdb not in self.names:
+            query = ("SELECT ?l WHERE { ?f wdt:P345 \"%s\". { ?f rdfs:label ?l } UNION { ?f skos:altLabel ?l } UNION "
+                     "{ ?w schema:about ?f; schema:isPartOf <https://pt.wikipedia.org/>; schema:name ?l } "
+                     "FILTER(LANG(?l) IN (\"pt-br\", \"pt\")) }" % imdb)
+            try:
+                data = await self.get_json("https://query.wikidata.org/sparql", params={"query": query}, timeout=ClientTimeout(total=5),
+                                           headers={"Accept": "application/sparql-results+json"})
+                rows = sorted((b["l"] for b in data["results"]["bindings"]), key=lambda x: x.get("xml:lang") != "pt-br")
+            except (SourceError, ClientError, TimeoutError, KeyError, TypeError):
+                return []  # sem o título traduzido a busca segue com os outros
+            # "Título (filme)" é desambiguação da Wikipédia.
+            self.names[imdb] = list(dict.fromkeys(re.sub(r"\s*\([^)]*\)$", "", x["value"]) for x in rows))[:4]
+            if self.names_file:
+                write_private(self.names_file, json.dumps(self.names, ensure_ascii=False).encode())
+        return self.names[imdb]
+
+    async def streams(self, kind, id_, name, year, season, episode, audio="", subs="", typed=""):
         tag = episode_tag(season, episode)
-        terms = f"{name} {tag or year}".strip()
+        local = await self.local_titles(id_) if "pt-BR" in (audio, subs) else []
+        # O que a pessoa digitou só serve se for um título, não um pedaço dele.
+        if not local and len(fold(typed).split()) > 1:
+            local = [typed]
+        titles = list({re.sub(r"[\W_]+", " ", fold(t)): t for t in reversed([name, *local])}.values())[::-1][:3]
         (a, e1), (b, e2) = await asyncio.gather(
-            self.ask("stream", kind, id_, lambda d, m: self.parse_streams(d, m, name)),
-            self.releases(terms, kind, title=name, year=year if kind == "movie" else ""))
+            self.ask("stream", kind, id_, lambda d, m: self.parse_streams(d, m, titles)),
+            self.releases(f"{name} {tag or year}".strip(), kind, audio, subs, titles, year if kind == "movie" else "", tag or year))
         return a + b, e1 + e2
 
     # ---------- Torrents por texto ----------
-    async def releases(self, query, kind, audio="", subs="", title="", year=""):
-        jobs = []
-        if self.cfg["archive"]:
-            jobs.append(("Internet Archive", self.archive(query, kind, audio, title, year)))
-        if self.cfg["peertube"] and not title and kind != "series":  # filmes de catálogo não estão lá
-            jobs.append(("PeerTube", self.peertube(query, kind, audio)))
-        if self.cfg["eduplay"] and not title and kind in ("all", "movie"):
-            jobs.append(("EduPlay", self.eduplay(query)))
-        if not title and kind in ("all", "audio"):
-            jobs += [(self.feed_name(u), self.podcast(u, query)) for u in self.cfg["podcasts"]]
-        queries = [query]
+    @staticmethod
+    def queries(query, audio, subs, titles, suffix):
+        """Buscas a fazer em cada indexador: até quatro, da mais geral à mais específica."""
+        out = [query]
         if "pt-BR" in (audio, subs):  # nomes brasileiros trazem o idioma por extenso
-            queries.append(query + (" dublado" if audio == "pt-BR" else " legendado"))
+            word = "dublado" if audio == "pt-BR" else "legendado"
+            for t in titles[1:] or [query]:
+                base = f"{t} {suffix}".strip() if titles[1:] else t
+                out += [f"{t} {word}", base]
+            if titles[1:]:
+                out.append(f"{titles[0]} {word}")
+        return list(dict.fromkeys(out))[:4]
+
+    async def releases(self, query, kind, audio="", subs="", titles=(), year="", suffix=""):
+        """`titles`: nomes de um título já escolhido, o original primeiro."""
+        titles, jobs = list(titles), []
+        if self.cfg["archive"]:
+            jobs += [("Internet Archive", self.archive(query, kind, audio, t, year)) for t in titles or [""]]
+        if self.cfg["peertube"] and not titles and kind != "series":  # filmes de catálogo não estão lá
+            jobs.append(("PeerTube", self.peertube(query, kind, audio)))
+        if self.cfg["eduplay"] and not titles and kind in ("all", "movie"):
+            jobs.append(("EduPlay", self.eduplay(query)))
+        if not titles and kind in ("all", "audio"):
+            jobs += [(self.feed_name(u), self.podcast(u, query)) for u in self.cfg["podcasts"]]
         for t in self.cfg["torznab"]:
-            jobs += [(t["name"], self.torznab(t, q, kind, title)) for q in queries]
+            jobs += [(t["name"], self.torznab(t, q, kind, titles)) for q in self.queries(query, audio, subs, titles, suffix)]
         items, errors = await self.gather(jobs)
         unique = {x["id"]: x for x in items}
         ranked = sorted(unique.values(), key=lambda x: x["seeds"] or 0, reverse=True)
         return ranked, list(dict.fromkeys(errors))
 
-    async def torznab(self, t, query, kind, title=""):
+    async def torznab(self, t, query, kind, title=()):
         body = await self.get(t["url"], params={"t": "search", "q": query, "cat": KINDS[kind], "apikey": t["key"]})
         try:
             root = ET.fromstring(body)
@@ -393,10 +441,12 @@ class Sources:
             return []
         q = f'title:({" AND ".join(words.split())}) AND mediatype:({media})'
         if year.isdigit():
-            q += f" AND year:{year}"
+            # Muitos envios só trazem o ano no nome, ou nem isso.
+            q += f" AND (year:{year} OR title:{year} OR (*:* AND NOT year:[* TO *]))"
         if audio in lang.ISO:
             codes = lang.ISO[audio].split() + (lang.ISO["pt"].split() if audio == "pt-BR" else [])
-            q += " AND language:(" + " OR ".join(f'"{c}"' for c in codes) + ")"
+            # Quem não informa o idioma também entra: a interface oferece conferir.
+            q += " AND (language:(" + " OR ".join(f'"{c}"' for c in codes) + ") OR (*:* AND NOT language:[* TO *]))"
         return await self.archive_query(q, 50, title)
 
     async def collection(self, name):

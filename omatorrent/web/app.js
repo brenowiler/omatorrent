@@ -137,6 +137,7 @@ const search = run(async () => {
     $('#q').value = '';
     return added(key);
   }
+  S.typed = q;
   await load('search?' + new URLSearchParams({q, type: $('#f-type').value, audio: $('#f-audio').value, subs: $('#f-subs').value}));
 });
 
@@ -156,7 +157,7 @@ async function loadStreams(id, ep) {
   renderDetail();
   const at = {type: t.type, id};
   const [streams, subs] = await Promise.all([
-    api('streams?' + new URLSearchParams({...at, name: t.name, year: t.year, ...(ep && {season: ep.season, episode: ep.episode})})).catch(e => ({releases: [], errors: [e.message]})),
+    api('streams?' + new URLSearchParams({...at, name: t.name, year: t.year, audio: $('#f-audio').value, subs: $('#f-subs').value, typed: S.typed || '', ...(ep && {season: ep.season, episode: ep.episode})})).catch(e => ({releases: [], errors: [e.message]})),
     api('subtitles?' + new URLSearchParams(at)).catch(() => ({subs: []}))]);
   if (S.title !== t || S.episode !== (ep || null)) return;
   S.streams = streams; S.subs = subs.subs;
